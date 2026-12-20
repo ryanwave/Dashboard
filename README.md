@@ -60,17 +60,55 @@ C:\Dashboard\
     M1 - Concept\                <- Milestone
       DC_NFB_2WD_1.25T\          <- Variant
         VPS Input Sheet.xlsx     <- Documents (.xlsx / .xlsm)
-  .dochub\                       <- created by DocHub: history, snapshots, audit log
+  .dochub\                       <- created by DocHub: history, snapshots, activity (one file per event)
 ```
 
 Existing folders work as they are: point DocHub at the root and it picks them up.
 
-## Running it (Windows)
+## Team setup: one shared OneDrive folder, no server
+
+DocHub runs on **each person's own PC** against the team's shared OneDrive / SharePoint
+folder, which OneDrive keeps in sync. Nobody hosts anything, nobody's laptop has to stay on,
+and nothing is exposed on the network: each copy only listens on its own PC (`127.0.0.1`).
+Access is exactly what OneDrive already grants your team.
+
+**Set up once (the owner):**
+
+1. Make sure the shared Dashboard folder is synced on your PC (OneDrive → *Add shortcut to My
+   files*, or SharePoint → *Sync*).
+2. Double-click **`Install to OneDrive folder.bat`** and paste that folder's path. It copies
+   the app (with its Python packages bundled) to `<shared folder>\.dochub\app` and puts
+   **`Open DocHub.bat`** in the shared folder.
+
+**Everyone else:** sync the same shared folder, then double-click **`Open DocHub.bat`** in it.
+DocHub opens in the browser, signed in with their Windows name. Needs Python 3.8+ on each PC
+(per-user install from python.org or the Company Portal; no admin rights).
+
+**How it stays safe with many people:**
+
+- Every save, status change and activity entry is written as its own small file, so two people
+  never write the same file and OneDrive has nothing to conflict on. Opening a document never
+  writes anything.
+- Saving checks the document's fingerprint: if a colleague (or Excel) changed it since you
+  opened it, you are asked to load the latest version. Your edits are kept and re-applied.
+- While a document is open, its banner shows who else has it open and who has unsaved edits.
+- Updating: run the installer again; everyone gets the new version through OneDrive.
+
+**Limits to know:**
+
+- OneDrive sync takes seconds to a minute, so very fast simultaneous edits can still collide.
+  OneDrive then keeps both files (one renamed with a PC name). The presence banner is there to
+  prevent this.
+- Don't edit the same document in Excel desktop and in DocHub at the same moment.
+- Snapshots of every revision are kept in `.dochub` (they count towards OneDrive storage).
+- People without Python can't launch it. They can still open the documents and the
+  `DocHub.xlsx` dashboard directly in OneDrive.
+
+## Running it on one PC (Windows)
 
 1. Install Python 3.10+ from python.org (tick "Add python.exe to PATH").
 2. Double-click **`install.bat`** (one time only).
-3. Double-click **`start.bat`**. It serves `C:\Dashboard` at http://localhost:8080.
-   Colleagues can open `http://<your-pc-name>:8080`.
+3. Double-click **`start.bat`**. It serves `C:\Dashboard` at http://localhost:8765 (this PC only).
 
 To try it with sample documents and demo history first, run
 **`start-demo.bat`**.

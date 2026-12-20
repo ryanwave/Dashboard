@@ -1,15 +1,22 @@
-"""Folder tree, revision history and activity log.
+"""Folder tree, revision history and activity log — safe for many users.
 
-Layout on disk (ROOT is e.g. C:\\Dashboard):
+DocHub can run on every team member's own PC, all pointing at the same
+OneDrive / SharePoint folder that OneDrive keeps in sync. So nothing here is
+ever written by two people: every event is its own small file, and reading a
+document never writes anything.
 
-    ROOT/<Model>/<Milestone>/<Variant>/<document>.xlsx   <- live documents
-    ROOT/.dochub/docs/<relative path>/revisions.json      <- revision log
-    ROOT/.dochub/docs/<relative path>/r0003.xlsx          <- full snapshots
-    ROOT/.dochub/docs/<relative path>/meta.json           <- status, etc.
-    ROOT/.dochub/activity.jsonl                           <- global feed
+    ROOT/<Model>/<Milestone>/<Variant>/<document>.xlsx        live documents
+    ROOT/.dochub/docs/<id>/path.txt                           which document
+    ROOT/.dochub/docs/<id>/revs/<stamp>_<user>_<rand>.json    one file per revision
+    ROOT/.dochub/docs/<id>/<stamp>_<user>_<rand>.xlsx         snapshot of that revision
+    ROOT/.dochub/docs/<id>/status/<stamp>_….json              sign-off status changes
+    ROOT/.dochub/docs/<id>/presence/<user>_<client>.json      "who has this open" heartbeats
+    ROOT/.dochub/activity/<yyyy-mm>/<stamp>_….json            global activity feed
+    ROOT/.dochub/app/                                         the app itself (optional)
 
-Every revision stores who, when, a note, and the exact list of changed
-cells (old -> new), so the change history is documented automatically.
+Every revision stores who, when, a note, and the exact list of changed cells
+(old -> new). Revision numbers are positions in time order, so they never clash.
+Older single-file history (revisions.json, meta.json, activity.jsonl) is still read.
 """
 from __future__ import annotations
 
@@ -17,6 +24,8 @@ import datetime as dt
 import hashlib
 import json
 import os
+import re
+import secrets
 import shutil
 import tempfile
 import threading
@@ -102,6 +111,48 @@ def sha256(path: Path) -> str:
     return h.hexdigest()
 
 
+def _stamp() -> str:
+    return dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+
+
+def _slug(text) -> str:
+    return re.sub(r"[^A-Za-z0-9]+", "-", str(text or "")).strip("-")[:40] or "unknown"
+
+
+def _ts(iso) -> float:
+    try:
+        return dt.datetime.fromisoformat(str(iso)).timestamp()
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _event_id(user) -> str:
+    return f"{_stamp()}_{_slug(user)}_{secrets.token_hex(3)}"
+
+
+_sha_cache: dict = {}
+
+
+def file_sha(path: Path) -> str:
+    st = path.stat()
+    key = (str(path), st.st_mtime_ns, st.st_size)
+    hit = _sha_cache.get(key)
+    if hit is None:
+        hit = _sha_cache[key] = sha256(path)
+        if len(_sha_cache) > 5000:
+            _sha_cache.clear()
+    return hit
+
+
+def is_placeholder(st) -> bool:
+    """True for OneDrive 'online-only' files: reading them would download them."""
+    attrs = getattr(st, "st_file_attributes", 0) or 0
+    return bool(attrs & (0x1000 | 0x40000 | 0x400000))  # OFFLINE | RECALL_ON_OPEN | RECALL_ON_DATA_ACCESS
+
+
+PRESENCE_SECONDS = 180
+
+
 def _visible(name: str) -> bool:
     return not (name.startswith(".") or name.startswith("~$") or name.startswith("__"))
 
@@ -185,28 +236,24 @@ class Store:
         rel = self.rel(f)
         try:
             st = f.stat()
-            size, mtime = st.st_size, st.st_mtime
+            size, mtime, online_only = st.st_size, st.st_mtime, is_placeholder(st)
         except OSError:
-            size, mtime = 0, 0
+            size, mtime, online_only = 0, 0, False
         revs = self._read_revisions(rel)
         last = revs[-1] if revs else None
-        meta = self._read_meta(rel)
         sub = f.parent.relative_to(base).as_posix() if f.parent != base else ""
         modified = dt.datetime.fromtimestamp(mtime).astimezone()
-        # Who edited last: DocHub's own log if it is up to date with the file,
-        # otherwise the "Last Modified By" that Excel stores inside the file.
-        tracked = last is not None and (last.get("mtime") == mtime or
-                                        abs(dt.datetime.fromisoformat(last["time"]).timestamp() - mtime) < 5)
-        if tracked:
+        # Who edited last: DocHub's history if it is up to date with the file,
+        # otherwise the "Last Modified By" that Excel stores inside the file
+        # (not read for online-only OneDrive files, which would download them).
+        changed_since = last is None or mtime > _ts(last["time"]) + 120
+        if not changed_since and last["user"] != "System":
             edited_by, edited_at = last["user"], last["time"]
-            if edited_by == "System":
-                core = self._core_props(f, mtime) if f.suffix.lower() in DOC_EXTS else {}
-                edited_by = core.get("lastModifiedBy") or core.get("creator") or "—"
-                edited_at = modified.isoformat(timespec="seconds")
         else:
-            core = self._core_props(f, mtime) if f.suffix.lower() in DOC_EXTS else {}
+            core = self._core_props(f, mtime) if f.suffix.lower() in DOC_EXTS and not online_only else {}
             edited_by = core.get("lastModifiedBy") or core.get("creator") or "—"
             edited_at = modified.isoformat(timespec="seconds")
+        rev = (last["rev"] + (1 if changed_since else 0)) if last else 0
         return {
             "name": f.stem,
             "file": f.name,
@@ -218,11 +265,11 @@ class Store:
             "modified": modified.isoformat(timespec="seconds"),
             "editedAt": edited_at,
             "editedBy": edited_by,
-            "rev": last["rev"] if last else 0,
+            "rev": rev,
             "revisions": len(revs),
             "lastUser": last["user"] if last else None,
             "lastNote": last.get("note") if last else None,
-            "status": meta.get("status", "Draft"),
+            "status": self._status(rel),
         }
 
     def tree(self) -> dict:
@@ -261,25 +308,55 @@ class Store:
 
     def _write_json(self, p: Path, data):
         p.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp = tempfile.mkstemp(dir=p.parent, suffix=".tmp")
+        fd, tmp = tempfile.mkstemp(dir=p.parent, prefix=".", suffix=".tmp")
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(data, fh, indent=1, ensure_ascii=False)
         os.replace(tmp, p)
 
     def _read_revisions(self, rel: str) -> list:
-        return self._read_json(self._doc_dir_path(rel) / "revisions.json", [])
+        """All recorded revisions of a document, oldest first, numbered 0, 1, 2…"""
+        d = self._doc_dir_path(rel)
+        recs = []
+        for r in self._read_json(d / "revisions.json", []):      # older single-file history
+            r = dict(r)
+            r.setdefault("id", f"legacy-{int(r.get('rev', 0)):04d}")
+            recs.append(r)
+        rd = d / "revs"
+        if rd.is_dir():
+            for f in rd.glob("*.json"):
+                r = self._read_json(f, None)
+                if isinstance(r, dict) and r.get("time") and r.get("file"):
+                    recs.append(r)
+        recs.sort(key=lambda r: (_ts(r.get("time")), r.get("id", "")))
+        # A colleague's save can reach this PC (via OneDrive) before their history
+        # file does; it is then briefly recorded as an outside change. Once the real
+        # record arrives, the duplicate is dropped.
+        real = {r.get("sha") for r in recs if r.get("kind") != "external"}
+        recs = [r for r in recs if not (r.get("kind") == "external" and r.get("sha") in real)]
+        for i, r in enumerate(recs):
+            r["rev"] = i
+        return recs
 
-    def _read_meta(self, rel: str) -> dict:
-        return self._read_json(self._doc_dir_path(rel) / "meta.json", {})
+    def _status(self, rel: str) -> str:
+        d = self._doc_dir_path(rel)
+        best = ((-1.0, ""), self._read_json(d / "meta.json", {}).get("status", "Draft"))
+        sd = d / "status"
+        if sd.is_dir():
+            for f in sd.glob("*.json"):
+                e = self._read_json(f, None)
+                key = (_ts(e.get("time")) if isinstance(e, dict) else 0, f.name)  # name = µs UTC stamp
+                if isinstance(e, dict) and e.get("status") in STATUSES and key >= best[0]:
+                    best = (key, e["status"])
+        return best[1]
 
     def log_activity(self, entry: dict):
-        with open(self.meta_root / "activity.jsonl", "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        folder = self.meta_root / "activity" / dt.date.today().strftime("%Y-%m")
+        self._write_json(folder / f"{_event_id(entry.get('user'))}.json", entry)
 
     def activity(self, limit=None) -> list:
         items = []
         try:
-            with open(self.meta_root / "activity.jsonl", encoding="utf-8") as fh:
+            with open(self.meta_root / "activity.jsonl", encoding="utf-8") as fh:   # older history
                 for line in fh:
                     try:
                         items.append(json.loads(line))
@@ -287,77 +364,105 @@ class Store:
                         pass
         except OSError:
             pass
-        items.reverse()
+        ad = self.meta_root / "activity"
+        if ad.is_dir():
+            for f in ad.rglob("*.json"):
+                e = self._read_json(f, None)
+                if isinstance(e, dict) and e.get("time"):
+                    e["id"] = f.stem                      # µs UTC stamp: orders events within a second
+                    items.append(e)
+        real = {(a.get("path"), a.get("sha")) for a in items if a.get("action") != "external" and a.get("sha")}
+        items = [a for a in items if not (a.get("action") == "external" and (a.get("path"), a.get("sha")) in real)]
+        items.sort(key=lambda a: (_ts(a.get("time")), a.get("id", "")), reverse=True)
         return items[:limit] if limit else items
 
     # --------------------------------------------------------------- revisions
-    def _snapshot(self, rel: str, rev: int, src: Path) -> str:
-        name = f"r{rev:04d}{src.suffix.lower()}"
+    def _snapshot(self, rel: str, rid: str, src: Path) -> str:
+        name = f"{rid}{src.suffix.lower()}"
         shutil.copy2(src, self.doc_dir(rel) / name)
         return name
 
-    def sync(self, rel: str) -> list:
-        """Make sure the revision log reflects the file on disk.
+    def _write_record(self, rel: str, rec: dict):
+        self._write_json(self.doc_dir(rel) / "revs" / f"{rec['id']}.json", rec)
 
-        Creates the baseline revision the first time a document is seen and
-        records a revision (with a cell diff) when the file was edited
-        outside the app, e.g. directly in Excel.
-        """
-        with _lock:
-            f = self.resolve(rel)
-            revs = self._read_revisions(rel)
+    def _outside_editor(self, f: Path) -> str:
+        try:
             st = f.stat()
-            if revs:
-                last = revs[-1]
-                if last.get("mtime") == st.st_mtime and last.get("size") == st.st_size:
-                    return revs
-                digest = sha256(f)
-                if digest == last.get("sha"):
-                    last["mtime"], last["size"] = st.st_mtime, st.st_size
-                    self._write_json(self.doc_dir(rel) / "revisions.json", revs)
-                    return revs
-                prev_snapshot = self.doc_dir(rel) / last["file"]
+            core = {} if is_placeholder(st) else self._core_props(f, st.st_mtime)
+        except OSError:
+            core = {}
+        return core.get("lastModifiedBy") or "Outside DocHub"
+
+    def _pending(self, rel: str, f: Path, revs: list, with_diff: bool):
+        """The live file's state when it differs from the last recorded revision
+        (edited in Excel, or by a colleague whose history has not synced yet).
+        Shown as a revision but only written down at the next save."""
+        sha = file_sha(f)
+        if revs and sha in {r.get("sha") for r in revs}:
+            return None
+        st = f.stat()
+        rec = {"id": "pending", "rev": revs[-1]["rev"] + 1 if revs else 0, "pending": True, "sha": sha,
+               "time": dt.datetime.fromtimestamp(st.st_mtime).astimezone().isoformat(timespec="seconds"),
+               "user": self._outside_editor(f), "changes": [], "file": None}
+        if revs:
+            rec.update(kind="external", note="Changed outside DocHub (in Excel, or by a colleague whose "
+                                             "DocHub history has not synced yet)")
+            if with_diff:
                 try:
-                    changes = diff_files(prev_snapshot, f)
+                    rec["changes"] = diff_files(self._doc_dir_path(rel) / revs[-1]["file"], f)
                 except Exception:
-                    changes = []
-                rev = last["rev"] + 1
-                entry = {
-                    "rev": rev, "user": "Outside DocHub", "time": now_iso(), "kind": "external",
-                    "note": "File was modified outside DocHub (e.g. directly in Excel)",
-                    "changes": changes, "file": self._snapshot(rel, rev, f),
-                    "sha": digest, "mtime": st.st_mtime, "size": st.st_size,
-                }
-            else:
-                entry = {
-                    "rev": 0, "user": "System", "time": now_iso(), "kind": "import",
-                    "note": "Document imported into DocHub", "changes": [],
-                    "file": self._snapshot(rel, 0, f), "sha": sha256(f),
-                    "mtime": st.st_mtime, "size": st.st_size,
-                }
-            revs.append(entry)
-            self._write_json(self.doc_dir(rel) / "revisions.json", revs)
-            if entry["kind"] == "external":
-                self.log_activity({"time": entry["time"], "user": entry["user"], "path": rel,
-                                   "action": "external", "rev": entry["rev"], "count": len(entry["changes"])})
-            return revs
+                    rec["changes"] = []
+        else:
+            rec.update(kind="import", note="Current version — DocHub records changes from the first save")
+        return rec
+
+    def _record_pending(self, rel: str, f: Path, user: str) -> list:
+        """Before writing a new revision, write down the state it starts from."""
+        revs = self._read_revisions(rel)
+        pend = self._pending(rel, f, revs, with_diff=True)
+        if pend:
+            rid = _event_id(pend["user"])
+            rec = {k: v for k, v in pend.items() if k not in ("pending", "rev")}
+            rec.update(id=rid, file=self._snapshot(rel, rid, f), recordedBy=user)
+            if rec["kind"] == "import":
+                rec.update(user="System", time=now_iso(), note="Document imported into DocHub")
+            self._write_record(rel, rec)
+            if rec["kind"] == "external":
+                self.log_activity({"time": now_iso(), "user": rec["user"], "path": rel, "action": "external",
+                                   "count": len(rec["changes"]), "sha": rec["sha"]})
+            revs = self._read_revisions(rel)
+        return revs
 
     def revisions(self, rel: str) -> list:
-        return self.sync(rel)
+        f = self.resolve(rel)
+        revs = self._read_revisions(rel)
+        pend = self._pending(rel, f, revs, with_diff=True) if f.is_file() else None
+        return revs + ([pend] if pend else [])
 
     def revision_file(self, rel: str, rev: int) -> Path:
         for r in self._read_revisions(rel):
             if r["rev"] == rev:
-                return self.doc_dir(rel) / r["file"]
+                return self._doc_dir_path(rel) / r["file"]
+        f = self.resolve(rel)
+        pend = self._pending(rel, f, self._read_revisions(rel), with_diff=False)
+        if pend and pend["rev"] == rev:
+            return f
         raise KeyError(f"Revision {rev} not found")
+
+    def _latest(self, rel: str, f: Path) -> dict:
+        revs = self._read_revisions(rel)
+        pend = self._pending(rel, f, revs, with_diff=False)
+        last = pend or revs[-1]
+        return {"rev": last["rev"], "user": last["user"], "time": last["time"], "note": last.get("note"),
+                "sha": file_sha(f), "count": len(revs) + (1 if pend else 0)}
 
     # ----------------------------------------------------------------- reading
     def load(self, rel: str, rev: int | None = None) -> dict:
+        """Read a document. Never writes anything (many people may be reading)."""
         live = self.resolve(rel)
         if not live.is_file():
             raise FileNotFoundError(rel)
         check_readable(live)
-        revs = self.sync(rel)
         f = live if rev is None else self.revision_file(rel, rev)
         st = f.stat()
         try:
@@ -367,19 +472,19 @@ class Store:
         except Exception as exc:
             raise DocError("parse", f"The workbook could not be read ({type(exc).__name__}: {exc}).",
                            "Please send this message to the DocHub maintainer together with the file name.") from exc
-        latest = revs[-1]
-        meta = self._read_meta(rel)
+        latest = self._latest(rel, live)
         return {
             **model,
             "path": rel,
             "name": Path(rel).stem,
             "file": Path(rel).name,
             "rev": latest["rev"],
+            "sha": latest["sha"],
             "viewingRev": rev,
             "lastUser": latest["user"],
             "lastTime": latest["time"],
-            "status": meta.get("status", "Draft"),
-            "revisions": len(revs),
+            "status": self._status(rel),
+            "revisions": latest["count"],
         }
 
     # ----------------------------------------------------------------- writing
@@ -418,77 +523,101 @@ class Store:
         typed, _ = self._typed_edits(f, edits)
         return excel_writer.apply_edits(f.read_bytes(), typed)
 
-    def save(self, rel: str, edits: dict, user: str, note: str, base_rev: int | None) -> dict:
+    def _check_base(self, rel: str, f: Path, base_rev, base_sha):
+        """Someone (here, in Excel, or on another PC via OneDrive) changed the file
+        since this user opened it."""
+        latest = self._latest(rel, f)
+        if base_sha is not None and base_sha != latest["sha"]:
+            raise Conflict(latest)
+        if base_sha is None and base_rev is not None and base_rev != latest["rev"]:
+            raise Conflict(latest)
+
+    def _replace(self, f: Path, data: bytes):
+        tmp = f.with_name(f".{f.name}.{secrets.token_hex(3)}.dochub.tmp")
+        tmp.write_bytes(data)
+        try:
+            os.replace(tmp, f)
+        except PermissionError as exc:
+            tmp.unlink(missing_ok=True)
+            raise FileLocked("The Excel file is open or locked (in Excel, or OneDrive is syncing it). "
+                             "Close it in Excel / wait a moment and save again.") from exc
+
+    def save(self, rel: str, edits: dict, user: str, note: str, base_rev: int | None = None,
+             base_sha: str | None = None) -> dict:
+        user = user or "Unknown"
         with _lock:
-            revs = self.sync(rel)
-            latest = revs[-1]
-            if base_rev is not None and base_rev != latest["rev"]:
-                raise Conflict(latest)
             f = self.resolve(rel)
+            self._check_base(rel, f, base_rev, base_sha)
             typed, changes = self._typed_edits(f, edits)
             if not changes:
-                return {"saved": False, "rev": latest["rev"], "changes": []}
-            data = excel_writer.apply_edits(f.read_bytes(), typed, user)
-            tmp = f.with_name(f".{f.name}.dochub.tmp")
-            tmp.write_bytes(data)
-            try:
-                os.replace(tmp, f)
-            except PermissionError as exc:
-                tmp.unlink(missing_ok=True)
-                raise FileLocked("The Excel file is open/locked on the server. Close it in Excel and save again.") from exc
-            st = f.stat()
-            rev = latest["rev"] + 1
-            entry = {
-                "rev": rev, "user": user or "Unknown", "time": now_iso(), "kind": "edit",
-                "note": (note or "").strip(), "changes": changes,
-                "file": self._snapshot(rel, rev, f), "sha": sha256(f),
-                "mtime": st.st_mtime, "size": st.st_size,
-            }
-            revs.append(entry)
-            self._write_json(self.doc_dir(rel) / "revisions.json", revs)
-            self.log_activity({"time": entry["time"], "user": entry["user"], "path": rel, "action": "edit",
-                               "rev": rev, "count": len(changes), "note": entry["note"]})
-            return {"saved": True, "rev": rev, "changes": changes}
+                return {"saved": False, "rev": self._latest(rel, f)["rev"], "changes": []}
+            self._record_pending(rel, f, user)
+            self._replace(f, excel_writer.apply_edits(f.read_bytes(), typed, user))
+            rid = _event_id(user)
+            rec = {"id": rid, "time": now_iso(), "user": user, "kind": "edit", "note": (note or "").strip(),
+                   "changes": changes, "file": self._snapshot(rel, rid, f), "sha": file_sha(f)}
+            self._write_record(rel, rec)
+            rev = self._read_revisions(rel)[-1]["rev"]
+            self.log_activity({"time": rec["time"], "user": user, "path": rel, "action": "edit", "rev": rev,
+                               "count": len(changes), "note": rec["note"], "sha": rec["sha"]})
+            return {"saved": True, "rev": rev, "sha": rec["sha"], "changes": changes}
 
     def restore(self, rel: str, rev: int, user: str) -> dict:
+        user = user or "Unknown"
         with _lock:
-            revs = self.sync(rel)
-            src = self.revision_file(rel, rev)
             f = self.resolve(rel)
+            src = self.revision_file(rel, rev)
+            if src == f:
+                return {"rev": self._latest(rel, f)["rev"]}
+            self._record_pending(rel, f, user)
             changes = diff_files(f, src)
-            tmp = f.with_name(f".{f.name}.dochub.tmp")
-            shutil.copyfile(src, tmp)
-            try:
-                os.replace(tmp, f)
-            except PermissionError as exc:
-                tmp.unlink(missing_ok=True)
-                raise FileLocked("The Excel file is open/locked on the server.") from exc
-            st = f.stat()
-            new_rev = revs[-1]["rev"] + 1
-            entry = {
-                "rev": new_rev, "user": user or "Unknown", "time": now_iso(), "kind": "restore",
-                "note": f"Restored revision {rev}", "changes": changes,
-                "file": self._snapshot(rel, new_rev, f), "sha": sha256(f),
-                "mtime": st.st_mtime, "size": st.st_size,
-            }
-            revs.append(entry)
-            self._write_json(self.doc_dir(rel) / "revisions.json", revs)
-            self.log_activity({"time": entry["time"], "user": entry["user"], "path": rel, "action": "restore",
-                               "rev": new_rev, "count": len(changes), "note": entry["note"]})
+            self._replace(f, src.read_bytes())
+            rid = _event_id(user)
+            rec = {"id": rid, "time": now_iso(), "user": user, "kind": "restore", "note": f"Restored revision {rev}",
+                   "changes": changes, "file": self._snapshot(rel, rid, f), "sha": file_sha(f)}
+            self._write_record(rel, rec)
+            new_rev = self._read_revisions(rel)[-1]["rev"]
+            self.log_activity({"time": rec["time"], "user": user, "path": rel, "action": "restore", "rev": new_rev,
+                               "count": len(changes), "note": rec["note"], "sha": rec["sha"]})
             return {"rev": new_rev}
 
     def set_status(self, rel: str, status: str, user: str):
         if status not in STATUSES:
             raise ValueError("Unknown status")
         self.resolve(rel)
-        meta = self._read_meta(rel)
-        old = meta.get("status", "Draft")
+        old = self._status(rel)
         if old == status:
             return
-        meta["status"] = status
-        self._write_json(self.doc_dir(rel) / "meta.json", meta)
-        self.log_activity({"time": now_iso(), "user": user or "Unknown", "path": rel, "action": "status",
+        user = user or "Unknown"
+        self._write_json(self.doc_dir(rel) / "status" / f"{_event_id(user)}.json",
+                         {"status": status, "user": user, "time": now_iso(), "from": old})
+        self.log_activity({"time": now_iso(), "user": user, "path": rel, "action": "status",
                            "note": f"{old} → {status}"})
+
+    # ------------------------------------------------------------- presence
+    def presence_ping(self, rel: str, user: str, client: str, dirty: bool):
+        self.resolve(rel)
+        name = f"{_slug(user)}_{_slug(client)[:16]}.json"
+        self._write_json(self.doc_dir(rel) / "presence" / name,
+                         {"user": user or "Someone", "client": client, "dirty": bool(dirty), "time": now_iso()})
+
+    def presence_leave(self, rel: str, user: str, client: str):
+        p = self._doc_dir_path(rel) / "presence" / f"{_slug(user)}_{_slug(client)[:16]}.json"
+        try:
+            p.unlink()
+        except OSError:
+            pass
+
+    def presence(self, rel: str, exclude_client: str | None = None) -> list:
+        d = self._doc_dir_path(rel) / "presence"
+        now, out = dt.datetime.now().timestamp(), []
+        if d.is_dir():
+            for f in d.glob("*.json"):
+                e = self._read_json(f, None)
+                if (isinstance(e, dict) and e.get("client") != exclude_client
+                        and now - _ts(e.get("time")) < PRESENCE_SECONDS):
+                    out.append({"user": e.get("user"), "dirty": bool(e.get("dirty")), "time": e.get("time")})
+        return sorted(out, key=lambda e: e["user"] or "")
 
     # ------------------------------------------------------- legacy formats
     def convert_legacy(self, rel: str, user: str) -> str:
@@ -503,7 +632,6 @@ class Store:
         new_rel = self.rel(target)
         self.log_activity({"time": now_iso(), "user": user or "Unknown", "path": new_rel, "action": "upload",
                            "note": f"Converted from {src.name}"})
-        self.sync(new_rel)
         return new_rel
 
     # --------------------------------------------------------------- folders
@@ -533,7 +661,6 @@ class Store:
         target.write_bytes(data)
         rel = self.rel(target)
         self.log_activity({"time": now_iso(), "user": user or "Unknown", "path": rel, "action": "upload"})
-        self.sync(rel)
         return rel
 
     def copy_document(self, rel: str, folder: str, new_name: str | None, user: str) -> str:

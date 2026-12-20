@@ -253,9 +253,50 @@ function parseHash() {
   return { view: "home" };
 }
 
+// ---------------------------------------------------------------- presence
+// Each open document sends a heartbeat every minute (a tiny file in the shared
+// folder), so colleagues see who else has it open — and who has unsaved edits.
+const CLIENT_ID = (crypto.randomUUID ? crypto.randomUUID() : String(Math.random()).slice(2)).slice(0, 12);
+let presenceTimer = null, presencePath = null;
+async function presenceBeat() {
+  if (!S.doc || readOnly()) return;
+  try {
+    const others = await postJSON("/api/presence", { path: S.doc.path, user: S.user, client: CLIENT_ID, dirty: pendingCount() > 0 });
+    paintPresence(others);
+  } catch (_) { /* best effort */ }
+}
+function presenceStart(path) {
+  if (presencePath === path) return;
+  presenceStop();
+  presencePath = path;
+  presenceBeat();
+  presenceTimer = setInterval(presenceBeat, 60000);
+}
+function presenceStop() {
+  if (!presencePath) return;
+  clearInterval(presenceTimer);
+  const body = JSON.stringify({ path: presencePath, user: S.user, client: CLIENT_ID, leave: true });
+  try { navigator.sendBeacon("/api/presence", new Blob([body], { type: "application/json" })); } catch (_) { /* ignore */ }
+  presencePath = null;
+}
+function paintPresence(others) {
+  const el = $("#presence");
+  if (!el) return;
+  if (!others || !others.length) { el.hidden = true; el.innerHTML = ""; return; }
+  const editing = others.filter((o) => o.dirty);
+  const names = (list) => list.map((o) => `<b>${esc(o.user)}</b>`).join(", ");
+  el.className = `banner ${editing.length ? "warn" : "info"}`;
+  el.innerHTML = editing.length
+    ? `${I.alert}<span>${names(editing)} ${editing.length > 1 ? "have" : "has"} unsaved edits in this document right now. Coordinate before saving — whoever saves second will be asked to reload.</span>`
+    : `${I.users}<span>${names(others)} ${others.length > 1 ? "also have" : "also has"} this document open.</span>`;
+  el.hidden = false;
+}
+window.addEventListener("pagehide", presenceStop);
+
 let leaving = false;
 async function route() {
   const r = parseHash();
+  if (r.view !== "doc" || (S.doc && r.path !== S.doc.path)) presenceStop();
   if (S.doc && pendingCount() && !(r.view === "doc" && r.path === S.doc.path) && !leaving) {
     saveDraft();
   }
@@ -811,6 +852,7 @@ async function offerDraft() {
 }
 
 function renderEditor() {
+  if (S.doc && !readOnly()) setTimeout(() => presenceStart(S.doc.path), 0);
   const d = S.doc;
   const main = $("#main");
   const ro = readOnly();
@@ -849,6 +891,7 @@ function renderEditor() {
       <div class="zoom"><button class="btn sm icon ghost" id="zOut" title="Zoom out">${I.minus}</button><button class="zval" id="zVal" title="Reset to 100%">${Math.round(S.zoom * 100)}%</button><button class="btn sm icon ghost" id="zIn" title="Zoom in">${I.plus}</button>
         <button class="btn sm ghost tb-toggle ${S.zoomMode === "fit" ? "on" : ""}" id="zFit" title="Fit the sheet width to the window">${I.fit}Fit</button></div>
     </div>
+    <div id="presence" hidden></div>
     <div class="ed-body">
       <div class="grid-wrap" id="gridWrap" tabindex="0"><div class="grid-zoom" id="gridZoom"></div></div>
       ${S.drawer ? `<aside class="drawer" id="drawer"></aside>` : ""}
@@ -1177,7 +1220,9 @@ function setValue(r, c, text, record = true) {
   editsChanged();
   return true;
 }
+let dirtyAnnounced = false;
 function editsChanged() {
+  if (pendingCount() > 0 !== dirtyAnnounced) { dirtyAnnounced = pendingCount() > 0; presenceBeat(); }
   const n = pendingCount();
   const btn = $("#edSave");
   if (btn) { btn.disabled = !n; const b = $("#saveCount"); b.hidden = !n; b.textContent = n; }
@@ -1463,7 +1508,7 @@ async function saveDialog() {
     actions: [{ label: "Keep editing" }, {
       label: `${I.save}Save revision`, primary: true, handler: async (w) => {
         try {
-          return await postJSON("/api/save", { path: S.doc.path, baseRev: S.doc.rev, user: S.user, note: $("#saveNote", w).value, edits: S.edits });
+          return await postJSON("/api/save", { path: S.doc.path, baseRev: S.doc.rev, baseSha: S.doc.sha, user: S.user, note: $("#saveNote", w).value, edits: S.edits });
         } catch (err) {
           if (err.status === 409) return { conflict: err };
           throw err;
@@ -1475,7 +1520,7 @@ async function saveDialog() {
   if (!res) return;
   if (res.conflict) {
     const again = await modal({
-      title: "Someone else saved first",
+      title: "Someone else changed this document",
       text: esc(res.conflict.message),
       icon: I.alert, iconStyle: "background:#fffaeb;color:#dc6803;box-shadow:0 0 0 7px #fffcf5",
       actions: [{ label: "Cancel" }, { label: "Load latest & keep my edits", primary: true }],
@@ -1579,6 +1624,7 @@ function renderDrawer() {
 const KIND = {
   edit: { icon: I.edit, label: "Edited in DocHub" },
   external: { icon: I.alert, label: "Changed outside DocHub" },
+  pending: { icon: I.alert, label: "Changed outside DocHub" },
   restore: { icon: I.restore, label: "Restored" },
   import: { icon: I.upload, label: "Imported" },
 };
@@ -1592,7 +1638,7 @@ function paintDrawer() {
     const withLabels = (h.changes || []).map((ch) => ({ ...ch, label: rowLabel(S.doc.sheets.find((s) => s.name === ch.sheet), ch.r, ch.c) }));
     return `<li class="k-${h.kind} ${open ? "open" : ""}" data-rev="${h.rev}" style="${open ? "padding-right:10px" : ""}">
       <span class="dot">${k.icon}</span>
-      <div class="rv-top"><b>Rev ${h.rev}</b>${h.rev === cur ? '<span class="pill st-approved nodot">Current</span>' : ""}<span class="when" title="${esc(fullTime(h.time))}">${timeAgo(h.time)}</span></div>
+      <div class="rv-top"><b>Rev ${h.rev}</b>${h.rev === cur ? '<span class="pill st-approved nodot">Current</span>' : ""}${h.pending ? '<span class="pill st-in-review nodot" title="Recorded in the history at the next save">not yet recorded</span>' : ""}<span class="when" title="${esc(fullTime(h.time))}">${timeAgo(h.time)}</span></div>
       <div class="rv-sub" style="margin-top:3px"><span class="avatar sm" style="width:20px;height:20px;font-size:9px">${esc(initials(h.user))}</span><b style="color:var(--ink-2)">${esc(h.user)}</b><span>· ${k.label}</span></div>
       ${h.note ? `<div class="rv-note">${esc(h.note)}</div>` : ""}
       <div class="rv-sub" style="margin-top:6px">
@@ -1671,5 +1717,14 @@ document.addEventListener("mousedown", (e) => {
   }
   window.addEventListener("hashchange", route);
   await route();
-  if (!S.user) askUser();
+  if (!S.user) {
+    let who = "";
+    try { who = (await getJSON("/api/whoami")).user || ""; } catch (_) { /* older server */ }
+    if (who) {
+      S.user = who;
+      try { localStorage.setItem("dochub:user", who); } catch (_) { /* ignore */ }
+      paintUser();
+      toast(`Signed in as ${who} (from Windows) — click your name to change it`);
+    } else askUser();
+  }
 })();

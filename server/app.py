@@ -150,9 +150,10 @@ def create_app(root: str) -> Flask:
         body = request.get_json(force=True)
         try:
             result = store.save(body["path"], body.get("edits") or {}, body.get("user"),
-                                body.get("note"), body.get("baseRev"))
+                                body.get("note"), body.get("baseRev"), body.get("baseSha"))
         except Conflict as c:
-            return err(f"{c.latest['user']} saved revision {c.latest['rev']} while you were editing. "
+            return err(f"{c.latest['user']} changed this document ({c.latest['time'][:16].replace('T', ' ')}) "
+                       f"while you were editing. "
                        "Reload to see their changes — your edits are kept in this browser.",
                        409, latest={k: c.latest.get(k) for k in ("rev", "user", "time", "note")})
         return jsonify(result)
@@ -177,7 +178,6 @@ def create_app(root: str) -> Flask:
     def export_get():
         path = request.args["path"]
         rev = request.args.get("rev", type=int)
-        store.sync(path)
         f = store.resolve(path) if rev is None else store.revision_file(path, rev)
         stem = Path(path).stem + (f"_rev{rev}" if rev is not None else "")
         return _download(f.read_bytes(), stem + Path(path).suffix)
@@ -213,13 +213,49 @@ def create_app(root: str) -> Flask:
         rel = store.copy_document(body["path"], body["folder"], body.get("name"), body.get("user"))
         return jsonify({"path": rel})
 
+    @app.post("/api/presence")
+    def presence():
+        body = request.get_json(force=True)
+        if body.get("leave"):
+            store.presence_leave(body["path"], body.get("user"), body.get("client", ""))
+            return jsonify([])
+        store.presence_ping(body["path"], body.get("user"), body.get("client", ""), body.get("dirty"))
+        return jsonify(store.presence(body["path"], exclude_client=body.get("client")))
+
+    @app.get("/api/whoami")
+    def whoami():
+        return jsonify({"user": windows_user_name()})
+
+    @app.get("/api/ping")
+    def ping():
+        return jsonify({"app": "DocHub", "root": str(store.root)})
+
     return app
+
+
+def windows_user_name() -> str:
+    """Display name of the signed-in Windows / Microsoft 365 user (e.g. 'Rayan M'), else the login name."""
+    try:
+        import ctypes
+        get = ctypes.windll.secur32.GetUserNameExW
+        size = ctypes.c_ulong(0)
+        get(3, None, ctypes.byref(size))           # 3 = NameDisplay
+        buf = ctypes.create_unicode_buffer(size.value or 256)
+        if get(3, buf, ctypes.byref(size)) and buf.value:
+            return buf.value
+    except Exception:
+        pass
+    return os.environ.get("USERNAME") or os.environ.get("USER") or ""
 
 
 def default_root() -> str:
     env = os.environ.get("DOCHUB_ROOT")
     if env:
         return env
+    # Installed inside the shared folder (<shared>/.dochub/app/server/app.py): serve that folder.
+    here = Path(__file__).resolve().parent
+    if here.parent.name == "app" and here.parent.parent.name == ".dochub":
+        return str(here.parent.parent.parent)
     if os.name == "nt":
         return r"C:\Dashboard"
     return str(Path(__file__).resolve().parent.parent / "sample_data" / "Dashboard")

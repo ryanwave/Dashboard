@@ -8,6 +8,7 @@ coast-down table, remarks and sign-off block). Values are illustrative.
 """
 import datetime as dt
 import json
+import os
 import random
 import shutil
 import sys
@@ -511,7 +512,6 @@ def seed_history(root: Path):
              "Payload revised as per GVW change", ""]
     for f in docs:
         rel = store.rel(f)
-        store.sync(rel)
         sheets = {"VPS Input"} if "VPS" in f.name else {"DVP Plan"}
         for _ in range(rnd.randint(1, 4)):
             edits = {}
@@ -519,34 +519,41 @@ def seed_history(root: Path):
                 if sheet in sheets:
                     edits.setdefault(sheet, {})[key] = rnd.choice(values)
             if edits:
-                store.save(rel, edits, rnd.choice(users), rnd.choice(notes), None)
+                store.save(rel, edits, rnd.choice(users), rnd.choice(notes))
         if rnd.random() < 0.6:
             store.set_status(rel, rnd.choice(["In Review", "Approved", "Draft", "Released"]), rnd.choice(users))
-    # spread timestamps over the last two weeks
+    # Spread the demo history over the last two weeks (each event is its own file).
     now = dt.datetime.now().astimezone()
-    act = store.meta_root / "activity.jsonl"
-    lines = [json.loads(line) for line in act.read_text(encoding="utf-8").splitlines() if line.strip()]
-    n = len(lines)
-    stamps = sorted(now - dt.timedelta(minutes=rnd.randint(30, 60 * 24 * 13)) for _ in range(n))
-    remap = {}
-    for line, ts in zip(lines, stamps):
-        new = ts.isoformat(timespec="seconds")
-        remap[(line["path"], line.get("rev"), line["action"])] = new
-        line["time"] = new
-    act.write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in lines) + "\n", encoding="utf-8")
-    for rj in (store.meta_root / "docs").rglob("revisions.json"):
-        revs = json.loads(rj.read_text(encoding="utf-8"))
-        rel = (rj.parent / "path.txt").read_text(encoding="utf-8")
-        first = None
-        for r in revs:
-            key = (rel, r["rev"], "edit")
-            if key in remap:
-                r["time"] = remap[key]
-                first = first or remap[key]
-        if first:
-            revs[0]["time"] = (dt.datetime.fromisoformat(first) - dt.timedelta(days=1)).isoformat(timespec="seconds")
-        rj.write_text(json.dumps(revs, indent=1, ensure_ascii=False), encoding="utf-8")
-
+    rec_files = sorted((store.meta_root / "docs").rglob("revs/*.json"))
+    recs = [(p_, json.loads(p_.read_text(encoding="utf-8"))) for p_ in rec_files]
+    edits = sorted([x for x in recs if x[1]["kind"] == "edit"], key=lambda x: x[1]["time"] + x[1]["id"])
+    stamps = sorted(now - dt.timedelta(minutes=rnd.randint(30, 60 * 24 * 13)) for _ in edits)
+    by_sha, last_time = {}, {}
+    for (p_, r), ts in zip(edits, stamps):
+        r["time"] = ts.isoformat(timespec="seconds")
+        by_sha[r["sha"]] = r["time"]
+        p_.write_text(json.dumps(r, indent=1, ensure_ascii=False), encoding="utf-8")
+        last_time[p_.parent.parent] = max(last_time.get(p_.parent.parent, ""), r["time"])
+    for p_, r in recs:
+        if r["kind"] == "import":
+            firsts = [x[1]["time"] for x in edits if x[0].parent == p_.parent]
+            r["time"] = (dt.datetime.fromisoformat(min(firsts)) - dt.timedelta(days=1)).isoformat(timespec="seconds") \
+                if firsts else (now - dt.timedelta(days=14)).isoformat(timespec="seconds")
+            p_.write_text(json.dumps(r, indent=1, ensure_ascii=False), encoding="utf-8")
+    for p_ in (store.meta_root / "activity").rglob("*.json"):
+        e = json.loads(p_.read_text(encoding="utf-8"))
+        e["time"] = by_sha.get(e.get("sha")) or (now - dt.timedelta(minutes=rnd.randint(30, 60 * 24 * 13))).isoformat(
+            timespec="seconds")
+        p_.write_text(json.dumps(e, indent=1, ensure_ascii=False), encoding="utf-8")
+    for p_ in (store.meta_root / "docs").rglob("status/*.json"):
+        e = json.loads(p_.read_text(encoding="utf-8"))
+        e["time"] = (now - dt.timedelta(minutes=rnd.randint(30, 60 * 24 * 13))).isoformat(timespec="seconds")
+        p_.write_text(json.dumps(e, indent=1, ensure_ascii=False), encoding="utf-8")
+    # documents' file times match their last recorded save (so they don't look edited outside DocHub)
+    for doc_dir, t in last_time.items():
+        rel = (doc_dir / "path.txt").read_text(encoding="utf-8")
+        ts = dt.datetime.fromisoformat(t).timestamp()
+        os.utime(root / rel, (ts, ts))
 
 if __name__ == "__main__":
     args = [a for a in sys.argv[1:] if not a.startswith("--")]

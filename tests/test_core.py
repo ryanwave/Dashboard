@@ -247,3 +247,101 @@ def test_text_writer_prefixed_namespace_new_rows_and_implicit_cells():
     assert '<x:c r="B12" t="b"><x:v>1</x:v></x:c>' in out
     import xml.etree.ElementTree as ET
     ET.fromstring(out.encode())
+
+
+# --------------------------------------------------------------------------
+# Several people, each running DocHub on their own PC against one OneDrive folder
+# --------------------------------------------------------------------------
+def _files(root):
+    return sorted(p.relative_to(root).as_posix() for p in (root / ".dochub").rglob("*") if p.is_file())
+
+
+def test_reading_never_writes(root):
+    before = _files(root)
+    c = create_app(str(root)).test_client()
+    c.get("/api/tree"), c.get("/api/stats"), c.get("/api/document?path=M/MS/V/Doc.xlsx")
+    c.get("/api/history?path=M/MS/V/Doc.xlsx")
+    assert _files(root) == before
+
+
+def test_two_pcs_never_write_the_same_file(root):
+    rel = "M/MS/V/Doc.xlsx"
+    pc_a, pc_b = Store(str(root)), Store(str(root))            # e.g. Priya's and Rayan's PCs
+    sha = pc_a.load(rel)["sha"]
+    files_before = set(_files(root))
+    pc_a.save(rel, {"Data": {"1,2": "11"}}, "Priya", "a", base_sha=sha)
+    after_a = set(_files(root)) - files_before
+    sha2 = pc_b.load(rel)["sha"]
+    pc_b.save(rel, {"Data": {"1,2": "12"}}, "Rayan", "b", base_sha=sha2)
+    after_b = set(_files(root)) - files_before - after_a
+    assert after_a and after_b and not (after_a & after_b)     # only new, separate files
+    assert not any(f.endswith(("revisions.json", "meta.json", "activity.jsonl")) for f in _files(root))
+    revs = pc_a.revisions(rel)
+    assert [(r["rev"], r["user"], r["kind"]) for r in revs] == [
+        (0, "System", "import"), (1, "Priya", "edit"), (2, "Rayan", "edit")]
+    assert [a["user"] for a in pc_b.activity()][:2] == ["Rayan", "Priya"]
+
+
+def test_stale_editor_gets_conflict(root):
+    rel = "M/MS/V/Doc.xlsx"
+    pc_a, pc_b = Store(str(root)), Store(str(root))
+    sha_b = pc_b.load(rel)["sha"]                               # Rayan opens the document
+    pc_a.save(rel, {"Data": {"1,2": "11"}}, "Priya", "", base_sha=pc_a.load(rel)["sha"])
+    with pytest.raises(Conflict) as exc:                        # …Priya saved meanwhile
+        pc_b.save(rel, {"Data": {"1,2": "99"}}, "Rayan", "", base_sha=sha_b)
+    assert exc.value.latest["user"] == "Priya"
+
+
+def test_change_synced_before_its_history_is_not_double_counted(root):
+    """OneDrive may deliver a colleague's saved .xlsx before their history file."""
+    import shutil
+    rel = "M/MS/V/Doc.xlsx"
+    store = Store(str(root))
+    store.save(rel, {"Data": {"1,2": "11"}}, "Priya", "", base_sha=store.load(rel)["sha"])
+    rec_dir = store._doc_dir_path(rel) / "revs"
+    held = root.parent / "held"
+    held.mkdir()
+    newest = sorted(rec_dir.glob("*.json"))[-1]
+    shutil.move(newest, held / newest.name)                     # her history file has not arrived yet
+    pend = store.revisions(rel)[-1]
+    assert pend.get("pending") and pend["kind"] == "external" and pend["user"] == "Priya"
+    store.save(rel, {"Data": {"1,3": "0.5"}}, "Rayan", "", base_sha=store.load(rel)["sha"])
+    shutil.move(held / newest.name, rec_dir / newest.name)      # …now it arrives
+    revs = store.revisions(rel)
+    assert [(r["user"], r["kind"]) for r in revs] == [("System", "import"), ("Priya", "edit"), ("Rayan", "edit")]
+
+
+def test_status_and_presence_across_pcs(root):
+    rel = "M/MS/V/Doc.xlsx"
+    pc_a, pc_b = Store(str(root)), Store(str(root))
+    pc_a.set_status(rel, "In Review", "Priya")
+    pc_b.set_status(rel, "Approved", "Rayan")
+    assert pc_a._status(rel) == "Approved"
+    pc_a.presence_ping(rel, "Priya", "tab-a", dirty=True)
+    assert pc_b.presence(rel, exclude_client="tab-b") == [
+        {"user": "Priya", "dirty": True, "time": pc_b.presence(rel)[0]["time"]}]
+    assert pc_a.presence(rel, exclude_client="tab-a") == []
+    pc_a.presence_leave(rel, "Priya", "tab-a")
+    assert pc_b.presence(rel) == []
+
+
+def test_old_single_file_history_still_reads(root):
+    import json
+    rel = "M/MS/V/Doc.xlsx"
+    store = Store(str(root))
+    d = store.doc_dir(rel)
+    import shutil
+    shutil.copy(root / rel, d / "r0000.xlsx")
+    (d / "revisions.json").write_text(json.dumps([{"rev": 0, "user": "System", "time": "2026-01-01T10:00:00+05:30",
+                                                   "kind": "import", "note": "", "changes": [], "file": "r0000.xlsx",
+                                                   "sha": excel_writer_sha(root / rel)}]))
+    (d / "meta.json").write_text(json.dumps({"status": "Released"}))
+    assert store._status(rel) == "Released"
+    assert store.load(rel)["rev"] == 0
+    store.save(rel, {"Data": {"1,2": "5"}}, "Priya", "", base_sha=store.load(rel)["sha"])
+    assert [r["rev"] for r in store.revisions(rel)] == [0, 1]
+
+
+def excel_writer_sha(p):
+    from server.storage import sha256
+    return sha256(p)
