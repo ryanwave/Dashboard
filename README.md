@@ -76,13 +76,18 @@ Access is exactly what OneDrive already grants your team.
 
 1. Make sure the shared Dashboard folder is synced on your PC (OneDrive → *Add shortcut to My
    files*, or SharePoint → *Sync*).
-2. Double-click **`Install to OneDrive folder.bat`** and paste that folder's path. It copies
-   the app (with its Python packages bundled) to `<shared folder>\.dochub\app` and puts
-   **`Open DocHub.bat`** in the shared folder.
+2. Double-click **`Install to OneDrive folder.bat`** and paste that folder's path. It puts
+   into the shared folder:
+   - `.dochub\python\`: a **portable Python** (python.org's official "embeddable" build,
+     about 22 MB; executables digitally signed by the Python Software Foundation);
+   - `.dochub\app\`: the app and its packages (pure Python only, nothing unsigned);
+   - **`Open DocHub.bat`**: the one file everyone double-clicks.
 
 **Everyone else:** sync the same shared folder, then double-click **`Open DocHub.bat`** in it.
-DocHub opens in the browser, signed in with their Windows name. Needs Python 3.8+ on each PC
-(per-user install from python.org or the Company Portal; no admin rights).
+DocHub opens in the browser, signed in with their Windows name. **Nothing is installed on
+their PC**: the launcher uses the portable Python from the shared folder. Tip: right-click
+`.dochub` → *Always keep on this device*, so the first launch doesn't wait for OneDrive to
+download it.
 
 **How it stays safe with many people:**
 
@@ -101,8 +106,8 @@ DocHub opens in the browser, signed in with their Windows name. Needs Python 3.8
   prevent this.
 - Don't edit the same document in Excel desktop and in DocHub at the same moment.
 - Snapshots of every revision are kept in `.dochub` (they count towards OneDrive storage).
-- People without Python can't launch it. They can still open the documents and the
-  `DocHub.xlsx` dashboard directly in OneDrive.
+- If your IT policy does not allow even signed programs to run from the OneDrive folder, the
+  launcher falls back to an installed Python (`py` / `python`), if there is one.
 
 ## Running it on one PC (Windows)
 

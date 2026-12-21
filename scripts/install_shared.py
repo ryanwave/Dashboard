@@ -4,19 +4,32 @@
 
 Afterwards the shared folder contains:
 
-    Open DocHub.bat          <- everyone double-clicks this
+    Open DocHub.bat          <- everyone double-clicks this (nothing to install)
+    .dochub/python/          <- portable Python (official python.org build, signed)
     .dochub/app/             <- the app (server, web page, bundled packages)
 
 Each person runs their own copy on their own PC (it listens on that PC only)
 against the same OneDrive-synced documents. Run this again to update everyone.
+
+Options:  --no-portable-python   don't add the portable Python (each PC needs its own)
+          --refresh-packages     re-download the bundled packages
 """
 import datetime as dt
+import io
 import shutil
 import subprocess
 import sys
+import urllib.request
+import zipfile
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
+
+# Official "embeddable" Windows build from python.org: no installer, no admin rights,
+# executables digitally signed by the Python Software Foundation.
+PY_VERSION = "3.13.17"
+PY_URL = f"https://www.python.org/ftp/python/{PY_VERSION}/python-{PY_VERSION}-embed-amd64.zip"
+PY_TAG = "".join(PY_VERSION.split(".")[:2])          # "313"
 
 LAUNCHER = r"""@echo off
 rem  DocHub launcher - keep this file in the shared Dashboard folder.
@@ -28,11 +41,16 @@ set "ROOT=%~dp0."
 set "APP=%~dp0.dochub\app\run.py"
 if not exist "%APP%" goto no_app
 
+if exist "%~dp0.dochub\python\python.exe" goto run_portable
 py -3 -c "pass" >nul 2>nul
 if not errorlevel 1 goto run_py
 python -c "pass" >nul 2>nul
 if not errorlevel 1 goto run_python
 goto no_python
+
+:run_portable
+start "DocHub" /min "%~dp0.dochub\python\python.exe" "%APP%" --root "%ROOT%" --open
+exit /b 0
 
 :run_py
 start "DocHub" /min py -3 "%APP%" --root "%ROOT%" --open
@@ -62,6 +80,48 @@ exit /b 1
 """
 
 
+def install_portable_python(dochub: Path) -> bool:
+    """Download and unpack the embeddable Python into <shared>/.dochub/python."""
+    target = dochub / "python"
+    marker = target / "DOCHUB_PYTHON_VERSION.txt"
+    if marker.is_file() and marker.read_text().strip() == PY_VERSION and (target / "python.exe").is_file():
+        print(f"Portable Python {PY_VERSION} is already in place.")
+    else:
+        print(f"Downloading portable Python {PY_VERSION} from python.org (about 11 MB)…")
+        try:
+            with urllib.request.urlopen(PY_URL, timeout=120) as r:
+                data = r.read()
+            z = zipfile.ZipFile(io.BytesIO(data))
+        except Exception as exc:  # noqa: BLE001
+            print(f"  Could not download it ({exc}).\n  Download {PY_URL} yourself and unzip it into {target},"
+                  " then run this installer again.")
+            return False
+        if target.exists():
+            shutil.rmtree(target)
+        target.mkdir(parents=True)
+        z.extractall(target)
+        marker.write_text(PY_VERSION + "\n")
+    # Tell the portable Python where DocHub and its packages live (relative to python.exe).
+    (target / f"python{PY_TAG}._pth").write_text(
+        f"python{PY_TAG}.zip\n.\n../app\n../app/vendor\n", encoding="ascii")
+    return True
+
+
+def bundle_packages(app: Path, for_portable: bool) -> bool:
+    cmd = [sys.executable, "-m", "pip", "install", "--quiet", "--no-compile", "--upgrade",
+           "--target", str(app / "vendor"), "-r", str(app / "requirements.txt")]
+    if for_portable:  # Windows packages for the portable Python, whatever PC runs this installer
+        cmd += ["--platform", "win_amd64", "--python-version", PY_VERSION.rsplit(".", 1)[0],
+                "--implementation", "cp", "--only-binary=:all:"]
+    print("Bundling the Python packages DocHub needs (flask, openpyxl, waitress)…")
+    ok = subprocess.run(cmd).returncode == 0
+    # Drop optional compiled speed-ups (e.g. MarkupSafe's _speedups): they are unsigned, so an
+    # Application Control policy would block them (with a pop-up). Pure-Python fallbacks are used.
+    for f in list((app / "vendor").rglob("*.pyd")) + list((app / "vendor").rglob("*.so")):
+        f.unlink()
+    return ok
+
+
 def main(argv):
     args = [a for a in argv if not a.startswith("--")]
     if not args:
@@ -86,19 +146,19 @@ def main(argv):
         shutil.copy2(REPO / name, app / name)
     (app / "VERSION.txt").write_text(f"Installed {dt.datetime.now():%Y-%m-%d %H:%M}\n", encoding="utf-8")
 
+    portable = "--no-portable-python" not in argv and install_portable_python(dest / ".dochub")
     if vendor_backup:
         vendor_backup.rename(app / "vendor")
         print("Kept the bundled packages (use --refresh-packages to reinstall them).")
     elif "--no-packages" not in argv:
-        print("Bundling the Python packages DocHub needs (flask, openpyxl, waitress)…")
-        res = subprocess.run([sys.executable, "-m", "pip", "install", "--quiet", "--no-compile", "--upgrade",
-                              "--target", str(app / "vendor"), "-r", str(app / "requirements.txt")])
-        if res.returncode != 0:
+        if not bundle_packages(app, portable):
             print("Could not bundle the packages. Each person will need:  python -m pip install flask openpyxl waitress")
 
     (dest / "Open DocHub.bat").write_text(LAUNCHER.replace("\n", "\r\n"), encoding="ascii")
-    print(f"\nDone. In {dest}:\n  • Open DocHub.bat   ← share this with your team (it is already in the shared folder)\n"
-          f"  • .dochub\\app       ← the app; run this installer again to update everyone\n")
+    print(f"\nDone. In {dest}:\n  • Open DocHub.bat   ← everyone double-clicks this (already in the shared folder)\n"
+          f"  • .dochub\\app       ← the app; run this installer again to update everyone\n"
+          + (f"  • .dochub\\python    ← portable Python {PY_VERSION}: nothing to install on anyone's PC\n"
+             if portable else ""))
     return 0
 
 

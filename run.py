@@ -44,8 +44,10 @@ def _running_dochub(port: int):
     """Root folder of a DocHub already listening on this port, else None."""
     import json
     import urllib.request
+    # Never through the PC's web proxy (corporate PCs have one): this is a local check.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/ping", timeout=1.5) as r:
+        with opener.open(f"http://127.0.0.1:{port}/api/ping", timeout=1.5) as r:
             data = json.load(r)
         return data.get("root") if data.get("app") == "DocHub" else None
     except Exception:
