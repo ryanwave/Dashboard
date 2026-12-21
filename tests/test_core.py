@@ -345,3 +345,66 @@ def test_old_single_file_history_still_reads(root):
 def excel_writer_sha(p):
     from server.storage import sha256
     return sha256(p)
+
+
+# --------------------------------------------------------------------------
+# DocHub Settings.xlsx: names, order, colours, folder location
+# --------------------------------------------------------------------------
+def _edit_settings(root, sheet, edits):
+    from server.settings import SETTINGS_NAME
+    wb = load_workbook(root / SETTINGS_NAME)
+    ws = wb[sheet]
+    for (r, c), v in edits.items():
+        ws.cell(r, c, v)
+    wb.save(root / SETTINGS_NAME)
+
+
+def test_settings_file_drives_names_order_and_visibility(root):
+    from server.settings_template import create_settings
+    (root / "M/MS2/V").mkdir(parents=True)
+    make_book(root / "M/MS2/V/Other.xlsx")
+    create_settings(root)
+    c = create_app(str(root)).test_client()
+    assert [d["name"] for d in c.get("/api/tree").get_json()["rootDocuments"]] == []   # settings file is not a document
+    # rename the model, rename + reorder milestones, hide nothing yet
+    _edit_settings(root, "Models", {(3, 2): "Model One"})
+    _edit_settings(root, "Milestones", {(3, 2): "First milestone", (3, 3): 2, (4, 2): "Second", (4, 3): 1})
+    t = c.get("/api/tree").get_json()
+    assert t["models"][0]["label"] == "Model One"
+    assert [ms["label"] for ms in t["models"][0]["milestones"]] == ["Second", "First milestone"]
+    a = c.get("/api/analytics").get_json()
+    assert {d["milestoneLabel"] for d in a["docs"]} == {"Second", "First milestone"}
+    # Show = No hides a milestone everywhere
+    _edit_settings(root, "Milestones", {(4, 5): "No"})
+    a = c.get("/api/analytics").get_json()
+    assert {d["milestoneLabel"] for d in a["docs"]} == {"First milestone"}
+
+
+def test_settings_statuses_and_types(root):
+    from server.settings_template import create_settings
+    create_settings(root)
+    _edit_settings(root, "Statuses", {(3, 1): "Work in progress", (6, 1): "Frozen", (6, 4): "Yes"})
+    _edit_settings(root, "Document types", {(3, 1): "Main docs", (3, 2): "doc"})
+    c = create_app(str(root)).test_client()
+    a = c.get("/api/analytics").get_json()
+    assert [s["name"] for s in a["statuses"]] == ["Work in progress", "In Review", "Approved", "Frozen"]
+    assert a["docs"][0]["status"] == "Work in progress"            # default = first status
+    assert a["docs"][0]["type"] == "Main docs"
+    r = c.post("/api/status", json={"path": "M/MS/V/Doc.xlsx", "status": "Released", "user": "T"})
+    assert r.status_code == 400                                       # not a configured status any more
+    assert c.post("/api/status", json={"path": "M/MS/V/Doc.xlsx", "status": "Frozen", "user": "T"}).status_code == 200
+    a = c.get("/api/analytics").get_json()
+    assert a["docs"][0]["status"] == "Frozen" and len(a["statusEvents"]) == 1
+
+
+def test_settings_documents_folder(tmp_path, root):
+    from server.settings_template import create_settings
+    hub = tmp_path / "hub"
+    hub.mkdir()
+    create_settings(hub)
+    rel = "../" + root.name                                           # documents live elsewhere, relative path
+    _edit_settings(hub, "Settings", {(3, 2): rel})
+    c = create_app(str(hub)).test_client()
+    s = c.get("/api/settings").get_json()
+    assert s["documentsRoot"] == str(root) and not s["errors"]
+    assert c.get("/api/tree").get_json()["models"][0]["name"] == "M"

@@ -14,7 +14,9 @@ import traceback
 
 from werkzeug.exceptions import HTTPException
 
+from . import settings as cfg
 from .excel_writer import EditError
+from .settings_template import create_settings
 from .storage import Conflict, DocError, FileLocked, Store
 
 log = logging.getLogger("dochub")
@@ -24,11 +26,49 @@ STATIC = Path(__file__).resolve().parent.parent / "static"
 XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
 
+def _decorate(tree: dict, s: dict) -> dict:
+    """Display names, order and visibility from DocHub Settings.xlsx."""
+    def node(level, n):
+        m = cfg.label(s, level, n["name"])
+        return {**n, "label": m["label"], "order": m["order"], "show": m["show"],
+                "mapped": m.get("mapped", True), "target": m.get("target"), "description": m.get("description", "")}
+
+    def sort(items):
+        return sorted((x for x in items if x["show"]), key=lambda x: (x["order"], x["label"].lower()))
+
+    models = []
+    for m in tree["models"]:
+        mm = node("models", m)
+        ms_list = []
+        for ms in m["milestones"]:
+            nms = node("milestones", ms)
+            nms["variants"] = sort(node("variants", v) for v in ms["variants"])
+            ms_list.append(nms)
+        mm["milestones"] = sort(ms_list)
+        models.append(mm)
+    return {**tree, "models": sort(models), "statuses": [x["name"] for x in s["statuses"]],
+            "statusConfig": s["statuses"], "title": s["title"], "organisation": s["organisation"]}
+
+
 def create_app(root: str) -> Flask:
     app = Flask(__name__, static_folder=None)
     app.config["MAX_CONTENT_LENGTH"] = 50 * 1024 * 1024
-    store = Store(root)
+    settings_root = Path(os.path.abspath(root))
+    docs_root = cfg.documents_folder(settings_root)
+    startup_errors = []
+    if not docs_root.is_dir():
+        startup_errors.append(f"The documents folder in {cfg.SETTINGS_NAME} was not found: {docs_root}. "
+                              f"Using {settings_root} instead.")
+        docs_root = settings_root
+    store = Store(str(docs_root))
     app.store = store
+    app.settings_root = settings_root
+
+    def settings() -> dict:
+        s = cfg.load(settings_root)
+        store.default_status = s["statuses"][0]["name"]
+        store.statuses = [x["name"] for x in s["statuses"]]
+        return s
 
     def err(msg, status=400, **extra):
         return jsonify({"error": msg, **extra}), status
@@ -89,7 +129,98 @@ def create_app(root: str) -> Flask:
     # ----------------------------------------------------------------- api
     @app.get("/api/tree")
     def tree():
-        return jsonify(store.tree())
+        return jsonify(_decorate(store.tree(), settings()))
+
+    @app.get("/api/analytics")
+    def analytics():
+        """Everything the dashboard plots, as flat lists (aggregated in the browser)."""
+        s = settings()
+        t = _decorate(store.tree(), s)
+        docs = []
+
+        def add(d, m=None, ms=None, v=None):
+            docs.append({
+                "path": d["path"], "name": d["name"], "file": d["file"], "supported": d["supported"],
+                "folder": d.get("folder", ""),
+                "model": m["name"] if m else "", "modelLabel": m["label"] if m else "(top folder)",
+                "milestone": ms["name"] if ms else "", "milestoneLabel": ms["label"] if ms else "(no milestone)",
+                "variant": v["name"] if v else "", "variantLabel": v["label"] if v else "(no variant)",
+                "type": cfg.doc_type(s, d["file"]), "status": d["status"], "editedAt": d["editedAt"],
+                "editedBy": d["editedBy"], "revisions": d["revisions"], "rev": d["rev"],
+            })
+        for d in t.get("rootDocuments", []):
+            add(d)
+        for m in t["models"]:
+            for d in m.get("documents", []):
+                add(d, m)
+            for ms in m["milestones"]:
+                for d in ms.get("documents", []):
+                    add(d, m, ms)
+                for v in ms["variants"]:
+                    for d in v["documents"]:
+                        add(d, m, ms, v)
+        paths = {d["path"] for d in docs}
+        edits = [{"time": a["time"], "user": a.get("user"), "path": a.get("path"), "count": a.get("count", 0)}
+                 for a in store.activity() if a.get("action") in ("edit", "restore", "external")
+                 and a.get("path") in paths]
+        status_events = [e for e in store.status_events() if e["path"] in paths]
+        milestones = {}
+        for m in t["models"]:
+            for ms in m["milestones"]:
+                milestones.setdefault(ms["name"], {"name": ms["name"], "label": ms["label"], "order": ms["order"],
+                                                   "target": ms.get("target")})
+        return jsonify({
+            "title": s["title"], "organisation": s["organisation"], "statuses": s["statuses"],
+            "models": [{"name": m["name"], "label": m["label"], "order": m["order"]} for m in t["models"]],
+            "milestones": sorted(milestones.values(), key=lambda x: (x["order"], x["label"].lower())),
+            "types": [t_["name"] for t_ in s["types"]] + ["Other"],
+            "docs": docs, "edits": edits, "statusEvents": status_events,
+            "now": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
+        })
+
+    @app.get("/api/activity")
+    def activity():
+        settings()
+        return jsonify(store.activity(request.args.get("limit", default=300, type=int)))
+
+    @app.get("/api/settings")
+    def get_settings():
+        s = settings()
+        raw = store.tree()
+        unmapped = {"models": set(), "milestones": set(), "variants": set()}
+        for m in raw["models"]:
+            if m["name"].lower() not in s["models"]:
+                unmapped["models"].add(m["name"])
+            for ms in m["milestones"]:
+                if ms["name"].lower() not in s["milestones"]:
+                    unmapped["milestones"].add(ms["name"])
+                for v in ms["variants"]:
+                    if v["name"].lower() not in s["variants"]:
+                        unmapped["variants"].add(v["name"])
+        path = settings_root / cfg.SETTINGS_NAME
+        return jsonify({**{k: v for k, v in s.items() if k not in ("models", "milestones", "variants")},
+                        "models": sorted(s["models"].values(), key=lambda x: x["order"]),
+                        "milestones": sorted(s["milestones"].values(), key=lambda x: x["order"]),
+                        "variants": sorted(s["variants"].values(), key=lambda x: x["order"]),
+                        "unmapped": {k: sorted(v) for k, v in unmapped.items()},
+                        "path": str(path), "exists": path.is_file(), "documentsRoot": str(store.root),
+                        "errors": s["errors"] + startup_errors,
+                        "canOpen": hasattr(os, "startfile")})
+
+    @app.post("/api/settings/create")
+    def make_settings():
+        p = create_settings(settings_root, store.root)
+        return jsonify({"path": str(p)})
+
+    @app.post("/api/settings/open")
+    def open_settings():
+        p = settings_root / cfg.SETTINGS_NAME
+        if not p.is_file():
+            create_settings(settings_root, store.root)
+        if not hasattr(os, "startfile"):
+            return err(f"Open this file in Excel: {p}", 400)
+        os.startfile(str(p))  # noqa: S606 - DocHub runs on the user's own PC
+        return jsonify({"opened": str(p)})
 
     @app.get("/api/stats")
     def stats():
@@ -166,6 +297,7 @@ def create_app(root: str) -> Flask:
     @app.post("/api/status")
     def status():
         body = request.get_json(force=True)
+        settings()
         store.set_status(body["path"], body["status"], body.get("user"))
         return jsonify({"ok": True})
 

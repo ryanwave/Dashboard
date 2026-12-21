@@ -22,6 +22,38 @@ automatically.
 | No overview for management | Dashboard with document count, revisions, contributors, status (Draft → In Review → Approved → Released) and a live audit trail |
 | People still need the Excel file | **Export to .xlsx at any time**, with or without unsaved edits. The server file stays a normal Excel file |
 
+## Dashboard
+
+The home page is a one-window, Power BI-style report of where every document stands:
+
+- **KPI tiles**: documents, % signed off, documents per open stage (Draft, In Review…),
+  changes in the last 30 days (with a 12-week trend line), and contributors.
+- **Sign-off status** (one bar split by stage), **Progress by milestone** (stacked columns
+  in milestone order, with % signed off and target dates), **Signed off · model × milestone**
+  (heatmap), **Documents by model**, **Signed off over time** (12 weeks), and **Details**.
+- **Everything is clickable**: clicking a bar, cell or label filters every other visual (click
+  again to clear), like Power BI's cross-filtering. The slicers at the top do the same. The
+  **Details** table lists the documents behind the selection, and each row opens the document.
+  Every chart can be switched to a table (⊞), and Details exports to CSV.
+- The activity feed has its own **Activity** tab; **Documents** holds the folder explorer.
+
+## DocHub Settings.xlsx: names, order, colours, folder location
+
+DocHub reads its names from **`DocHub Settings.xlsx`** in the shared folder (created
+automatically from your folders by the installer). Edit it in Excel, save, and refresh
+DocHub. The **Settings** tab shows what was read, lists folders the file doesn't mention, and
+has an **Open in Excel** button.
+
+| Sheet | What it controls |
+|---|---|
+| Settings | **Documents folder** (`.` = next to the file; relative paths and `%OneDriveCommercial%` work), dashboard title, organisation |
+| Statuses | sign-off stages in order, colour (hex), and whether each **counts as signed off** |
+| Models / Milestones / Variants | folder name → display name, order, show/hide; milestones can have a **target date** |
+| Document types | groups files by text in their name (e.g. "VPS") for the dashboard's type filter |
+
+Only names and settings live here. Renaming a milestone in the file changes what DocHub
+shows; the folders themselves are not touched.
+
 ## Features
 
 - **Excel-faithful rendering**: column widths, row heights, merged cells, theme

@@ -158,6 +158,10 @@ def _visible(name: str) -> bool:
 
 
 class Store:
+    # Set from DocHub Settings.xlsx by the app on every request.
+    default_status = "Draft"
+    statuses = STATUSES
+
     def __init__(self, root: str):
         # abspath (not resolve) so junctions / OneDrive folders / mapped drives
         # inside the root are treated as part of it.
@@ -210,7 +214,7 @@ class Store:
             if not _visible(e.name):
                 continue
             try:
-                if e.is_file() and e.suffix.lower() in ALL_EXTS:
+                if e.is_file() and e.suffix.lower() in ALL_EXTS and e.name.lower() != "dochub settings.xlsx":
                     out.append(e)
                 elif recursive and _depth < 6 and e.is_dir():
                     out.extend(self._docs(e, True, _depth + 1))
@@ -339,13 +343,13 @@ class Store:
 
     def _status(self, rel: str) -> str:
         d = self._doc_dir_path(rel)
-        best = ((-1.0, ""), self._read_json(d / "meta.json", {}).get("status", "Draft"))
+        best = ((-1.0, ""), self._read_json(d / "meta.json", {}).get("status", self.default_status))
         sd = d / "status"
         if sd.is_dir():
             for f in sd.glob("*.json"):
                 e = self._read_json(f, None)
                 key = (_ts(e.get("time")) if isinstance(e, dict) else 0, f.name)  # name = µs UTC stamp
-                if isinstance(e, dict) and e.get("status") in STATUSES and key >= best[0]:
+                if isinstance(e, dict) and e.get("status") and key >= best[0]:
                     best = (key, e["status"])
         return best[1]
 
@@ -581,9 +585,31 @@ class Store:
                                "count": len(changes), "note": rec["note"], "sha": rec["sha"]})
             return {"rev": new_rev}
 
+    def status_events(self) -> list:
+        """Every sign-off status change, oldest first: {time, path, from, to, user}."""
+        out = []
+        docs = self.meta_root / "docs"
+        if not docs.is_dir():
+            return out
+        for d in docs.iterdir():
+            sd = d / "status"
+            if not sd.is_dir():
+                continue
+            try:
+                rel = (d / "path.txt").read_text(encoding="utf-8").strip()
+            except OSError:
+                continue
+            for f in sd.glob("*.json"):
+                e = self._read_json(f, None)
+                if isinstance(e, dict) and e.get("status"):
+                    out.append({"time": e.get("time"), "path": rel, "from": e.get("from"), "to": e["status"],
+                                "user": e.get("user"), "id": f.stem})
+        out.sort(key=lambda e: (_ts(e["time"]), e["id"]))
+        return out
+
     def set_status(self, rel: str, status: str, user: str):
-        if status not in STATUSES:
-            raise ValueError("Unknown status")
+        if status not in self.statuses:
+            raise ValueError(f"Unknown status '{status}' — statuses are set in DocHub Settings.xlsx")
         self.resolve(rel)
         old = self._status(rel)
         if old == status:

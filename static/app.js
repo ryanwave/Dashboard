@@ -46,7 +46,7 @@ const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", 
 const enc = encodeURIComponent;
 const colName = (c) => { let s = ""; while (c > 0) { const m = (c - 1) % 26; s = String.fromCharCode(65 + m) + s; c = Math.floor((c - 1) / 26); } return s; };
 const initials = (name) => (name || "?").split(/[\s._-]+/).filter(Boolean).slice(0, 2).map((p) => p[0].toUpperCase()).join("") || "?";
-const statusClass = (s) => "st-" + String(s || "Draft").toLowerCase().replace(/\s+/g, "-");
+const statusClass = (s) => "st-" + String(s || "Draft").toLowerCase().replace(/[^a-z0-9]+/g, "-");
 const plural = (n, w) => `${n} ${w}${n === 1 ? "" : "s"}`;
 const fmtSize = (b) => (b > 1048576 ? (b / 1048576).toFixed(1) + " MB" : Math.max(1, Math.round(b / 1024)) + " KB");
 
@@ -183,7 +183,19 @@ function findNode(model, milestone, variant) {
   const v = ms?.variants.find((x) => x.name === variant);
   return { m, ms, v };
 }
-async function loadTree() { S.tree = await getJSON("/api/tree"); }
+async function loadTree() {
+  S.tree = await getJSON("/api/tree");
+  applyStatusStyles(S.tree.statusConfig || []);
+}
+/** Status badges and dots take their colours from DocHub Settings.xlsx. */
+function applyStatusStyles(list) {
+  let st = $("#statusStyles");
+  if (!st) { st = document.createElement("style"); st.id = "statusStyles"; document.head.appendChild(st); }
+  st.textContent = list.map((s) => {
+    const c = statusClass(s.name), col = /^#[0-9a-f]{6}$/i.test(s.color) ? s.color : "#98a2b3";
+    return `.pill.${c},.status-select.${c}{background:${col}1f;color:#101828}.pill.${c}::before{background:${col}}.tdot.${c}{background:${col}}`;
+  }).join("\n");
+}
 
 // ---------------------------------------------------------------- user
 function paintUser() {
@@ -206,6 +218,12 @@ async function askUser(force = false) {
   if (name) { S.user = name; localStorage.setItem("dochub:user", name); paintUser(); }
 }
 
+/** Display name of a folder (from DocHub Settings.xlsx), by its path parts. */
+function folderLabel(parts) {
+  const { m, ms, v } = findNode(...parts);
+  const node = [m, ms, v][parts.length - 1];
+  return node?.label || parts[parts.length - 1];
+}
 function folderHash(parts) { return "#/f/" + parts.filter(Boolean).map(enc).join("/"); }
 
 // ---------------------------------------------------------------- search
@@ -250,6 +268,7 @@ function parseHash() {
   const params = new URLSearchParams(qs || "");
   if (parts[0] === "d") return { view: "doc", path: decodeURIComponent(parts.slice(1).join("/")), rev: params.has("rev") ? +params.get("rev") : null };
   if (parts[0] === "f") return { view: "folder", parts: parts.slice(1).map(decodeURIComponent) };
+  if (["activity", "settings", "docs"].includes(parts[0])) return { view: parts[0] };
   return { view: "home" };
 }
 
@@ -320,7 +339,40 @@ async function route() {
     if (r.view === "folder") for (let i = 1; i <= r.parts.length; i++) S.open.add(r.parts.slice(0, i).join("/"));
     saveOpen();
     renderSidebar();
-    if (r.view === "folder") renderFolder(r.parts); else await renderHome();
+    if (r.view === "folder") renderFolder(r.parts);
+    else if (r.view === "docs") renderDocsHome();
+    else if (r.view === "activity") await renderActivity();
+    else if (r.view === "settings") await renderSettings();
+    else await renderDashboard();
+  }
+  paintTabs(r);
+}
+
+// Dashboard / Activity / Settings use the full window; Documents shows the folder tree.
+function paintTabs(r) {
+  const tab = r.view === "home" ? "home" : r.view === "activity" ? "activity" : r.view === "settings" ? "settings" : "docs";
+  document.body.classList.toggle("wide", tab !== "docs");
+  $$(".tabs a").forEach((a) => a.classList.toggle("on", a.dataset.tab === tab));
+}
+
+function renderDocsHome() {
+  const main = $("#main");
+  const models = S.tree?.models || [];
+  const docs = allDocs();
+  main.innerHTML = `<div class="page"><div class="page-head"><div><h1>Documents</h1><p>${plural(models.length, "model")} · ${plural(docs.length, "document")} — open a folder in the explorer, or pick a model below.</p></div>
+    <button class="btn primary" id="fNew">${I.folderPlus}New model</button></div>
+    <div class="doc-grid">${models.map((m) => {
+      const n = countDocs(m);
+      return `<div class="card doc-card" data-href="${folderHash([m.name])}"><div class="top"><span class="xl-icon lg" style="background:#eff4ff;color:#155eef">${I.folder.replace("<svg", '<svg width="22" height="22"')}</span>
+        <div><h4>${esc(m.label || m.name)}</h4><div class="path">Model · ${plural(m.milestones.length, "milestone")} · ${plural(n, "document")}</div></div></div>
+        <div class="meta">${m.milestones.map((ms) => `<span class="pill rev">${esc(ms.label || ms.name)}</span>`).join("")}</div></div>`;
+    }).join("")}</div>
+    ${docs.length ? `<h3 style="margin:28px 0 12px;font-size:16px">Recently edited</h3><div id="docTable"></div>` : ""}</div>`;
+  $("#fNew").addEventListener("click", () => newFolderDialog(0));
+  $$(".doc-card[data-href]", main).forEach((el) => el.addEventListener("click", () => (location.hash = el.dataset.href)));
+  if (docs.length) {
+    S.docSort = { key: "edited", dir: -1 };
+    renderDocTable($("#docTable"), docs.slice().sort((a, b) => (b.editedAt > a.editedAt ? 1 : -1)).slice(0, 12));
   }
 }
 
@@ -329,17 +381,17 @@ function saveOpen() { try { localStorage.setItem("dochub:tree", JSON.stringify([
 
 /** Model › Milestone › Variant › (sub-folders) › documents, as generic nodes. */
 function buildTree() {
-  const mk = (name, parts, kind) => ({ name, parts, kind, id: parts.join("/"), folders: [], docs: [] });
+  const mk = (name, parts, kind, label) => ({ name, label: label || name, parts, kind, id: parts.join("/"), folders: [], docs: [] });
   const root = mk("", [], "root");
   root.docs = S.tree?.rootDocuments || [];
   for (const m of S.tree?.models || []) {
-    const nm = mk(m.name, [m.name], "model");
+    const nm = mk(m.name, [m.name], "model", m.label);
     nm.docs = m.documents || [];
     for (const ms of m.milestones) {
-      const nms = mk(ms.name, [m.name, ms.name], "milestone");
+      const nms = mk(ms.name, [m.name, ms.name], "milestone", ms.label);
       nms.docs = ms.documents || [];
       for (const v of ms.variants) {
-        const nv = mk(v.name, [m.name, ms.name, v.name], "variant");
+        const nv = mk(v.name, [m.name, ms.name, v.name], "variant", v.label);
         for (const d of v.documents) {
           let node = nv;
           for (const part of (d.folder || "").split("/").filter(Boolean)) {
@@ -368,10 +420,10 @@ function treeHtml(node, depth, active) {
     const open = S.open.has(f.id);
     const current = active.folder === f.id;
     html += `<div class="tn">
-      <div class="trow folder ${open ? "open" : ""} ${current ? "current" : ""}" style="--d:${depth}" data-id="${esc(f.id)}" data-kind="${f.kind}" title="${esc(KIND_LABEL[f.kind])}: ${esc(f.name)}">
+      <div class="trow folder ${open ? "open" : ""} ${current ? "current" : ""}" style="--d:${depth}" data-id="${esc(f.id)}" data-kind="${f.kind}" title="${esc(KIND_LABEL[f.kind])}: ${esc(f.label)}${f.label !== f.name ? ` (folder ${esc(f.name)})` : ""}">
         <span class="tw">${I.chevRight}</span>
         <span class="ti">${open ? I.folderOpen : I.folder}</span>
-        <span class="nm">${esc(f.name)}</span><span class="ct">${f.count}</span>
+        <span class="nm">${esc(f.label)}</span><span class="ct">${f.count}</span>
       </div>
       ${open ? `<div class="tkids">${treeHtml(f, depth + 1, active)}${!f.folders.length && !f.docs.length ? `<div class="tempty" style="--d:${depth + 1}">Empty</div>` : ""}</div>` : ""}
     </div>`;
@@ -396,7 +448,7 @@ function renderSidebar(activePath) {
   const depth = [S.sel.model, S.sel.milestone, S.sel.variant].filter(Boolean).length;
   const newLabel = ["Model", "Milestone", "Variant"][depth];
   sb.innerHTML = `<div class="side-section">
-      <button class="nav-item ${home ? "active" : ""}" data-href="#/">${I.home}Overview</button>
+      <button class="nav-item ${home ? "active" : ""}" data-href="#/">${I.home}Dashboard</button>
     </div>
     <div class="side-title tree-title"><span>Explorer</span>
       <button class="btn sm icon ghost" id="treeCollapse" title="Collapse all">${I.collapse}</button></div>
@@ -568,12 +620,12 @@ function renderFolder(parts) {
     main.innerHTML = `<div class="page"><div class="empty-state"><div class="big">${I.folder}</div><h3>Folder not found</h3><p>It may have been renamed or moved on the server.</p><a class="btn" href="#/">Back to overview</a></div></div>`;
     return;
   }
-  const crumbs = [`<a href="#/">Home</a>`];
-  parts.forEach((p, i) => crumbs.push(`<span class="sep">/</span>`, i === parts.length - 1 ? `<span>${esc(p)}</span>` : `<a href="${folderHash(parts.slice(0, i + 1))}">${esc(p)}</a>`));
+  const crumbs = [`<a href="#/docs">Documents</a>`];
+  parts.forEach((p, i) => crumbs.push(`<span class="sep">/</span>`, i === parts.length - 1 ? `<span>${esc(folderLabel(parts.slice(0, i + 1)))}</span>` : `<a href="${folderHash(parts.slice(0, i + 1))}">${esc(folderLabel(parts.slice(0, i + 1)))}</a>`));
   const head = (title, sub, actions) => `<div class="page-head"><div><div class="crumbs">${crumbs.join("")}</div><h1>${esc(title)}</h1><p>${sub}</p></div><div style="display:flex;gap:8px">${actions}</div></div>`;
 
   if (v) {
-    main.innerHTML = `<div class="page">${head(v.name, `${plural(v.documents.length, "document")} in ${esc(m.name)} › ${esc(ms.name)}`,
+    main.innerHTML = `<div class="page">${head(v.label || v.name, `${plural(v.documents.length, "document")} in ${esc(m.label || m.name)} › ${esc(ms.label || ms.name)}`,
       `<button class="btn" id="fNew">${I.folderPlus}New variant</button><button class="btn primary" id="fUpload">${I.upload}Upload Excel</button>`)}
       ${v.documents.length ? `<div id="docTable"></div>`
         : `<div class="card empty-state"><div class="big">${I.upload}</div><h3>No documents yet</h3><p>Upload an Excel workbook, or copy one from another variant.</p><button class="btn primary" id="fUpload2">${I.upload}Upload Excel</button></div>`}
@@ -586,18 +638,18 @@ function renderFolder(parts) {
   }
   const children = ms ? ms.variants : m.milestones;
   const childLabel = ms ? "Variant" : "Milestone";
-  main.innerHTML = `<div class="page">${head(ms ? ms.name : m.name,
+  main.innerHTML = `<div class="page">${head(ms ? ms.label || ms.name : m.label || m.name,
     ms ? `${plural(children.length, "variant")} · ${plural(countDocs(ms), "document")}` : `${plural(children.length, "milestone")} · ${plural(countDocs(m), "document")}`,
     `<button class="btn primary" id="fNew">${I.folderPlus}New ${childLabel.toLowerCase()}</button>`)}
     <div class="doc-grid">${children.map((c) => {
       const docs = c.documents || c.variants.flatMap((x) => x.documents);
       const sub = c.variants ? `${plural(c.variants.length, "variant")} · ${plural(docs.length, "document")}` : plural(docs.length, "document");
-      const chips = c.variants ? c.variants.map((x) => `<span class="pill rev">${esc(x.name)}</span>`).join("") :
+      const chips = c.variants ? c.variants.map((x) => `<span class="pill rev">${esc(x.label || x.name)}</span>`).join("") :
         docs.slice(0, 3).map((d) => `<span class="pill ${statusClass(d.status)}">${esc(d.name.length > 26 ? d.name.slice(0, 24) + "…" : d.name)}</span>`).join("");
       const last = docs.slice().sort((a, b) => (b.modified > a.modified ? 1 : -1))[0];
       return `<div class="card doc-card" data-href="${folderHash([...parts, c.name])}">
         <div class="top"><span class="xl-icon lg" style="background:#eff4ff;color:#155eef">${I.folder.replace("<svg", '<svg width="22" height="22"')}</span>
-        <div><h4>${esc(c.name)}</h4><div class="path">${childLabel} · ${sub}</div></div></div>
+        <div><h4>${esc(c.label || c.name)}</h4><div class="path">${childLabel} · ${sub}</div></div></div>
         <div class="meta">${chips || '<span style="color:var(--faint)">Empty</span>'}</div>
         <div class="foot"><span>${last ? "Updated " + timeAgo(last.modified) : "No documents yet"}</span>${I.chevRight.replace("<svg", '<svg width="16" height="16"')}</div></div>`;
     }).join("") || `<div class="card empty-state" style="grid-column:1/-1"><div class="big">${I.folder}</div><h3>No ${childLabel.toLowerCase()}s yet</h3><p>Create one to start organising documents.</p></div>`}</div>

@@ -411,17 +411,28 @@ def dvp_workbook(project):
 
 TREE = {
     "P115": {
+        "M0 - Kickoff": ["DC_NFB_2WD_1.25T", "SC_FB_2WD_1.5T"],
         "M1 - Concept": ["DC_NFB_2WD_1.25T", "SC_FB_2WD_1.5T"],
         "M2 - Design Signoff": ["DC_NFB_2WD_1.25T", "DC_NFB_4WD_1.25T"],
+        "M3 - Validation": ["DC_NFB_2WD_1.25T"],
     },
     "P149": {
-        "M1 - Concept": ["DC_FB_2WD_1.1T"],
+        "M0 - Kickoff": ["DC_FB_2WD_1.1T"],
+        "M1 - Concept": ["DC_FB_2WD_1.1T", "SC_FB_2WD_1.3T"],
         "M3 - Validation": ["DC_FB_2WD_1.1T", "SC_FB_2WD_1.3T"],
     },
     "P201": {
-        "M0 - Kickoff": ["Base_2WD"],
+        "M0 - Kickoff": ["Base_2WD", "Base_4WD"],
+        "M1 - Concept": ["Base_2WD"],
+    },
+    "P301": {
+        "M0 - Kickoff": ["Base"],
+        "M2 - Design Signoff": ["Base"],
     },
 }
+# How far sign-off has got, per milestone (earlier milestones are further along)
+STAGE_ODDS = {"M0": [0.05, 0.1, 0.35, 0.5], "M1": [0.15, 0.25, 0.35, 0.25], "M2": [0.35, 0.35, 0.2, 0.1],
+              "M3": [0.55, 0.3, 0.15, 0.0]}
 
 
 def build(root: Path):
@@ -520,8 +531,11 @@ def seed_history(root: Path):
                     edits.setdefault(sheet, {})[key] = rnd.choice(values)
             if edits:
                 store.save(rel, edits, rnd.choice(users), rnd.choice(notes))
-        if rnd.random() < 0.6:
-            store.set_status(rel, rnd.choice(["In Review", "Approved", "Draft", "Released"]), rnd.choice(users))
+        # walk the document through the sign-off stages (Draft -> In Review -> Approved -> Released)
+        odds = STAGE_ODDS.get(rel.split("/")[1][:2], [0.25] * 4) if rel.count("/") >= 2 else [0.5, 0.5, 0, 0]
+        target = rnd.choices(range(4), weights=odds)[0]
+        for stage in ("In Review", "Approved", "Released")[:target]:
+            store.set_status(rel, stage, rnd.choice(users))
     # Spread the demo history over the last two weeks (each event is its own file).
     now = dt.datetime.now().astimezone()
     rec_files = sorted((store.meta_root / "docs").rglob("revs/*.json"))
@@ -545,10 +559,21 @@ def seed_history(root: Path):
         e["time"] = by_sha.get(e.get("sha")) or (now - dt.timedelta(minutes=rnd.randint(30, 60 * 24 * 13))).isoformat(
             timespec="seconds")
         p_.write_text(json.dumps(e, indent=1, ensure_ascii=False), encoding="utf-8")
-    for p_ in (store.meta_root / "docs").rglob("status/*.json"):
+    # sign-off steps spread over the last 12 weeks, in order per document
+    for d in (store.meta_root / "docs").iterdir():
+        steps = sorted((d / "status").glob("*.json")) if (d / "status").is_dir() else []
+        if not steps:
+            continue
+        times = sorted(now - dt.timedelta(minutes=rnd.randint(60, 60 * 24 * 84)) for _ in steps)
+        for p_, ts in zip(steps, times):
+            e = json.loads(p_.read_text(encoding="utf-8"))
+            e["time"] = ts.isoformat(timespec="seconds")
+            p_.write_text(json.dumps(e, indent=1, ensure_ascii=False), encoding="utf-8")
+    for p_ in (store.meta_root / "activity").rglob("*.json"):
         e = json.loads(p_.read_text(encoding="utf-8"))
-        e["time"] = (now - dt.timedelta(minutes=rnd.randint(30, 60 * 24 * 13))).isoformat(timespec="seconds")
-        p_.write_text(json.dumps(e, indent=1, ensure_ascii=False), encoding="utf-8")
+        if e.get("action") == "status":
+            e["time"] = (now - dt.timedelta(minutes=rnd.randint(60, 60 * 24 * 84))).isoformat(timespec="seconds")
+            p_.write_text(json.dumps(e, indent=1, ensure_ascii=False), encoding="utf-8")
     # documents' file times match their last recorded save (so they don't look edited outside DocHub)
     for doc_dir, t in last_time.items():
         rel = (doc_dir / "path.txt").read_text(encoding="utf-8")
@@ -564,4 +589,6 @@ if __name__ == "__main__":
     store_formula_results(target)
     if "--seed-history" in sys.argv:
         seed_history(target)
+    from server.settings_template import create_settings
+    create_settings(target)
     print(f"Sample documents written to {target}")

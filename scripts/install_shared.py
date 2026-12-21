@@ -155,6 +155,12 @@ def main(argv):
             print("Could not bundle the packages. Each person will need:  python -m pip install flask openpyxl waitress")
 
     (dest / "Open DocHub.bat").write_text(LAUNCHER.replace("\n", "\r\n"), encoding="ascii")
+    sys.path.insert(0, str(REPO))
+    from server.settings import SETTINGS_NAME
+    from server.settings_template import create_settings
+    had_settings = (dest / SETTINGS_NAME).exists()
+    create_settings(dest)  # only if missing: never overwrites your edits
+    print(("Kept your " if had_settings else "Created ") + f"{SETTINGS_NAME} (names, order, colours, folder location).")
     print(f"\nDone. In {dest}:\n  • Open DocHub.bat   ← everyone double-clicks this (already in the shared folder)\n"
           f"  • .dochub\\app       ← the app; run this installer again to update everyone\n"
           + (f"  • .dochub\\python    ← portable Python {PY_VERSION}: nothing to install on anyone's PC\n"
