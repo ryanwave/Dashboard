@@ -241,7 +241,7 @@ function bindSearch() {
       : `<div class="empty">No documents match “${esc(input.value)}”</div>`;
     box.hidden = false;
   };
-  const go = (d) => { if (!d) return; input.value = ""; box.hidden = true; input.blur(); openDoc(d.path); };
+  const go = (d) => { if (!d) return; input.value = ""; box.hidden = true; input.blur(); openEntry(d); };
   input.addEventListener("input", () => { active = 0; paint(); });
   input.addEventListener("focus", paint);
   input.addEventListener("blur", () => setTimeout(() => (box.hidden = true), 150));
@@ -258,6 +258,11 @@ function bindSearch() {
 }
 
 // ---------------------------------------------------------------- routing
+function openEntry(d) {
+  if (d && d.path) openDoc(d.path);
+  else if (d && d.link) window.open(d.link, "_blank", "noopener");
+  else toast("This document has no file in the folder and no OneDrive link in DocHub.xlsx", "error");
+}
 function openDoc(path, rev) {
   location.hash = "#/d/" + enc(path) + (rev != null ? `?rev=${rev}` : "");
 }
@@ -429,7 +434,7 @@ function treeHtml(node, depth, active) {
     </div>`;
   }
   for (const d of node.docs) {
-    html += `<div class="trow doc ${active.doc === d.path ? "current" : ""}" style="--d:${depth}" data-path="${esc(d.path)}" title="${esc(d.file)}\n${esc(d.status)} · edited ${esc(fullTime(d.editedAt))} by ${esc(d.editedBy || "—")}">
+    html += `<div class="trow doc ${d.path && active.doc === d.path ? "current" : ""}" style="--d:${depth}" data-path="${esc(d.path)}" data-link="${esc(d.link || "")}" title="${esc(d.file)}\n${esc(d.status)} · edited ${esc(fullTime(d.editedAt))} by ${esc(d.editedBy || "—")}">
       <span class="tw"></span>${xlIcon(d)}<span class="nm">${esc(d.name)}</span>
       ${d.supported === false ? `<span class="tdot" style="background:#dc6803" title="Old format"></span>` : `<span class="tdot ${statusClass(d.status)}" title="${esc(d.status)}"></span>`}
     </div>`;
@@ -477,7 +482,7 @@ function renderSidebar(activePath) {
     saveOpen();
     if (isCurrent) renderSidebar(activePath); else location.hash = folderHash(parts);
   }));
-  sb.querySelectorAll(".trow.doc").forEach((el) => el.addEventListener("click", () => openDoc(el.dataset.path)));
+  sb.querySelectorAll(".trow.doc").forEach((el) => el.addEventListener("click", () => openEntry({ path: el.dataset.path, link: el.dataset.link })));
   sb.querySelector(".trow.current")?.scrollIntoView({ block: "nearest" });
   $("#sbUpload")?.addEventListener("click", () => uploadDialog());
   $("#sbNew")?.addEventListener("click", () => newFolderDialog());
@@ -681,7 +686,7 @@ function renderDocTable(el, docs) {
   const th = (k, label) => `<button class="dt-h ${key === k ? "on" : ""}" data-sort="${k}">${label}${key === k ? `<span class="arr">${dir > 0 ? "▲" : "▼"}</span>` : ""}</button>`;
   el.innerHTML = `<div class="doc-table card" role="table">
     <div class="dt-head" role="row">${th("name", "Document name")}${th("edited", "Last edited")}${th("by", "Edited by")}${th("status", "Sign-off status")}${th("rev", "Rev")}<span></span></div>
-    ${sorted.map((d) => `<div class="dt-row" role="row" tabindex="0" data-path="${esc(d.path)}" title="Open ${esc(d.file)}">
+    ${sorted.map((d) => `<div class="dt-row" role="row" tabindex="0" data-path="${esc(d.path)}" data-link="${esc(d.link || "")}" title="${d.path ? "Open " + esc(d.file) : "Open in OneDrive"}">
       <div class="dt-name">${xlIcon(d, true)}<div><div class="fn">${esc(d.name)}<span class="ext">.${esc(d.format)}</span></div>
         <small>${d.folder ? `${I.folder.replace("<svg", '<svg width="12" height="12"')} ${esc(d.folder)} · ` : ""}${fmtSize(d.size)}${d.supported === false ? " · old format — click to convert" : ""}</small></div></div>
       <div class="dt-date"><div>${fmtDate(d.editedAt)}</div><small>${timeAgo(d.editedAt)}</small></div>
@@ -696,8 +701,8 @@ function renderDocTable(el, docs) {
     renderDocTable(el, docs);
   }));
   el.querySelectorAll(".dt-row").forEach((r) => {
-    r.addEventListener("click", () => openDoc(r.dataset.path));
-    r.addEventListener("keydown", (e) => { if (e.key === "Enter") openDoc(r.dataset.path); });
+    r.addEventListener("click", () => openEntry({ path: r.dataset.path, link: r.dataset.link }));
+    r.addEventListener("keydown", (e) => { if (e.key === "Enter") openEntry({ path: r.dataset.path, link: r.dataset.link }); });
   });
 }
 
@@ -916,7 +921,7 @@ function renderEditor() {
       <div class="ed-title">
         <div class="crumbs"><a href="#/">Home</a>${crumbHtml}</div>
         <h2><span class="xl-icon">X</span><span class="name" title="${esc(d.file)}">${esc(d.name)}</span>
-          ${ro ? `<span class="pill rev nodot">Viewing Rev ${d.viewingRev}</span>` : `<select class="status-select pill ${statusClass(d.status)}" id="edStatus">${statuses.map((s) => `<option ${s === d.status ? "selected" : ""}>${s}</option>`).join("")}</select>`}
+          ${ro ? `<span class="pill rev nodot">Viewing Rev ${d.viewingRev}</span>` : d.statusLocked ? `<span class="pill ${statusClass(d.status)}" title="The stage is set in DocHub.xlsx">${esc(d.status)}</span>` : `<select class="status-select pill ${statusClass(d.status)}" id="edStatus">${statuses.map((s) => `<option ${s === d.status ? "selected" : ""}>${s}</option>`).join("")}</select>`}
         </h2>
         <div class="ed-meta"><span class="pill rev">Rev ${d.rev}</span><span>Last saved by <b>${esc(d.lastUser)}</b> · <span title="${esc(fullTime(d.lastTime))}">${timeAgo(d.lastTime)}</span></span></div>
       </div>

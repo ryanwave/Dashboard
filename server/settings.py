@@ -34,7 +34,8 @@ DEFAULT_STATUSES = [
     {"name": "Released", "order": 4, "color": "#0e3d7e", "signedOff": True,
      "description": "Signed off and released"},
 ]
-DEFAULTS = {"documentsFolder": ".", "title": "Engineering Document Dashboard", "organisation": ""}
+DEFAULTS = {"documentsFolder": ".", "title": "Engineering Document Dashboard", "organisation": "",
+            "register": "DocHub.xlsx"}
 
 _lock = threading.Lock()
 _cache: dict = {}
@@ -126,6 +127,8 @@ def parse(path: Path) -> dict:
                 val = _pick(row, "value")
                 if key.startswith("documents folder"):
                     s["documentsFolder"] = _text(val) or "."
+                elif key.startswith("register"):
+                    s["register"] = _text(val) or DEFAULTS["register"]
                 elif key.startswith("dashboard title"):
                     s["title"] = _text(val) or DEFAULTS["title"]
                 elif key.startswith("organisation") or key.startswith("organization"):

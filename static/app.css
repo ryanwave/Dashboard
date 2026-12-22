@@ -788,7 +788,7 @@ body.wide .sidebar { display: none; }
 table.det { width: 100%; border-collapse: collapse; font-size: 12.5px; }
 table.det th { position: sticky; top: 0; background: #fafafa; text-align: left; font-weight: 600; color: #666; padding: 7px 10px; border-bottom: 1px solid #e7e7e7; white-space: nowrap; z-index: 1; }
 table.det td { padding: 7px 10px; border-bottom: 1px solid #f2f2f2; white-space: nowrap; max-width: 210px; overflow: hidden; text-overflow: ellipsis; }
-table.det td.nm { max-width: 230px; }
+table.det td.nm { max-width: 190px; }
 table.det td.nm { font-weight: 600; color: #155eef; }
 table.det td.num { font-variant-numeric: tabular-nums; color: #444; }
 table.det tbody tr { cursor: pointer; }
@@ -825,3 +825,4 @@ table.det .pill { font-size: 11px; padding: 1px 8px; }
   .dash > .tile { grid-column: 1 / -1 !important; min-height: 280px; }
   .set-grid { grid-template-columns: 1fr; }
 }
+.dash-warn { margin: 0 18px 18px; border-radius: 10px; }

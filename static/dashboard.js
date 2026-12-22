@@ -62,7 +62,9 @@ async function renderDashboard() {
   }
   main.innerHTML = `<div class="dash" id="dash">
     <div class="dash-head">
-      <div class="dash-title"><h1>${esc(D.data.title)}</h1><span>${esc(D.data.organisation || "")}${D.data.organisation ? " · " : ""}Updated ${new Date(D.data.now).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</span></div>
+      <div class="dash-title"><h1>${esc(D.data.title)}</h1><span>${esc(D.data.organisation || "")}${D.data.organisation ? " · " : ""}${D.data.mode === "register"
+        ? `Source: ${esc(D.data.source.split(/[\\/]/).pop())} · saved ${D.data.sourceModified ? fullTime(D.data.sourceModified) : "—"}`
+        : `Updated ${new Date(D.data.now).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`}</span></div>
       <div class="slicers" id="slicers"></div>
       <button class="btn sm ghost" id="dashRefresh" title="Reload the data">${I.restore}Refresh</button>
     </div>
@@ -71,10 +73,11 @@ async function renderDashboard() {
     <section class="tile t-mile"><header><h3>Progress by milestone</h3><span class="sub">documents per stage</span>${tableBtn()}</header><div class="body" id="vMile"></div></section>
     <section class="tile t-heat"><header><h3>Signed off · model × milestone</h3><span class="sub">% of documents</span>${tableBtn()}</header><div class="body" id="vHeat"></div></section>
     <section class="tile t-model"><header><h3>Documents by model</h3><span class="sub">by sign-off status</span>${tableBtn()}</header><div class="body" id="vModel"></div></section>
-    <section class="tile t-trend"><header><h3>Signed off over time</h3><span class="sub">last 12 weeks</span>${tableBtn()}</header><div class="body" id="vTrend"></div></section>
+    <section class="tile t-trend"><header><h3 id="trendTitle">Signed off over time</h3><span class="sub" id="trendSub">last 12 weeks</span>${tableBtn()}</header><div class="body" id="vTrend"></div></section>
     <section class="tile t-detail"><header><h3>Details</h3><span class="sub" id="detSub"></span><button class="btn sm ghost" id="csvBtn" title="Download the listed documents as CSV">${I.download}CSV</button></header><div class="body scroll" id="vDetail"></div></section>
     <div class="viz-tip" id="vizTip" hidden></div>
-  </div>`;
+  </div>
+  ${D.data.sourceErrors?.length ? `<div class="banner warn dash-warn">${I.alert}<span>${D.data.sourceErrors.map(esc).join("<br>")}</span></div>` : ""}`;
   $("#dashRefresh").addEventListener("click", () => renderDashboard());
   $("#csvBtn").addEventListener("click", downloadCsv);
   $$(".tile .tbl-toggle").forEach((b) => b.addEventListener("click", () => {
@@ -143,22 +146,15 @@ function sparkline(values, w = 96, h = 26) {
 }
 function paintKpis() {
   const docs = filtered();
-  const now = Date.parse(D.data.now);
-  const paths = new Set(docs.map((d) => d.path));
-  const edits = D.data.edits.filter((e) => paths.has(e.path));
-  const recent = edits.filter((e) => now - Date.parse(e.time) <= 30 * DAY);
-  const people = new Set(recent.map((e) => e.user).filter(Boolean));
   const so = docs.filter(signedOff).length;
   const sts = statuses();
-  const open = sts.filter((s) => !s.signedOff);
   const tiles = [
     { k: "Documents", v: fmt(docs.length), sub: `${plural(new Set(docs.map((d) => d.model)).size, "model")} · ${plural(new Set(docs.map((d) => d.milestone)).size, "milestone")}`, hero: true },
-    { k: "Signed off", v: `${pct(so, docs.length)}%`, sub: `${so} of ${docs.length} documents`,
-      meter: pct(so, docs.length), click: sts.filter((s) => s.signedOff).length === 1 ? { status: sts.find((s) => s.signedOff).name } : null },
-    ...open.slice(0, 2).map((s) => ({ k: s.name, v: fmt(docs.filter((d) => d.status === s.name).length), sub: s.description || "",
-      swatch: s.color, click: { status: s.name } })),
-    { k: "Changes · 30 days", v: fmt(recent.length), sub: "per week, last 12 weeks", spark: weekly(edits, 12, now), go: "#/activity" },
-    { k: "Contributors · 30 days", v: fmt(people.size), sub: [...people].slice(0, 3).join(", ") || "no edits yet", go: "#/activity" },
+    { k: "Signed off", v: `${pct(so, docs.length)}%`, sub: `${so} of ${docs.length} documents`, meter: pct(so, docs.length) },
+    ...sts.slice(0, 4).map((s) => {
+      const n = docs.filter((d) => d.status === s.name).length;
+      return { k: s.name, v: fmt(n), sub: `${pct(n, docs.length)}% of documents${s.signedOff ? " · signed off" : ""}`, swatch: s.color, click: { status: s.name } };
+    }),
   ];
   $("#kpis").innerHTML = tiles.map((t, i) => `<button class="kpi-tile ${t.click || t.go ? "clickable" : ""} ${t.click && D.filters.status === t.click.status ? "sel" : ""}" data-i="${i}">
       <span class="k">${t.swatch ? `<i style="background:${t.swatch}"></i>` : ""}${esc(t.k)}</span>
@@ -355,6 +351,7 @@ function paintModels() {
 
 // 5 · Signed off over time: cumulative line with area wash + crosshair
 function paintTrend() {
+  if (D.data.mode === "register") { paintOwners(); return; }
   const { el, w, h, table } = box("#vTrend");
   const docs = filtered();
   const now = Date.parse(D.data.now);
@@ -398,24 +395,65 @@ function paintTrend() {
   hit.addEventListener("mouseleave", () => { xh.setAttribute("visibility", "hidden"); xd.setAttribute("visibility", "hidden"); tipEl.hidden = true; });
 }
 
+// 5b · Documents by owner (register mode): stacked horizontal bars, busiest owner first
+function paintOwners() {
+  $("#trendTitle").textContent = "Documents by owner";
+  $("#trendSub").textContent = "by sign-off status";
+  const { el, w, h, table } = box("#vTrend");
+  const docs = filtered(["owner", "status"]);
+  const sts = statuses().slice().reverse();
+  const owners = [...new Set(docs.map((d) => d.owner || "(no owner)"))]
+    .map((o) => ({ o, list: docs.filter((d) => (d.owner || "(no owner)") === o) }))
+    .sort((a, b) => b.list.length - a.list.length || a.o.localeCompare(b.o));
+  if (table) {
+    el.innerHTML = htmlTable(["Owner", ...statuses().map((s) => s.name), "Total"], owners.map((r) => [r.o, ...statuses().map((s) => r.list.filter((d) => d.status === s.name).length), r.list.length]));
+    return;
+  }
+  if (!owners.length) { el.innerHTML = `<div class="empty">No documents in this selection</div>`; return; }
+  const shown = owners.slice(0, Math.max(1, Math.floor(h / 30)));
+  const pad = { l: Math.min(150, 12 + Math.max(...shown.map((r) => r.o.length)) * 6.6), r: 34, t: 6, b: 6 };
+  const band = Math.min(40, (h - pad.t - pad.b) / shown.length), bh = Math.min(20, band * 0.55);
+  const max = Math.max(...shown.map((r) => r.list.length));
+  const sx = (v) => (v / max) * (w - pad.l - pad.r);
+  let g = "";
+  shown.forEach((r, i) => {
+    const key = r.o === "(no owner)" ? "" : r.o;
+    const cy = pad.t + band * i + band / 2, y0 = cy - bh / 2;
+    let x = pad.l;
+    const parts = sts.filter((s) => r.list.some((d) => d.status === s.name));
+    parts.forEach((s, j) => {
+      const v = r.list.filter((d) => d.status === s.name).length;
+      const wd = Math.max(1, sx(v) - (j < parts.length - 1 ? 2 : 0));
+      g += `<g class="mark ${dimmed("owner", key) || dimmed("status", s.name) ? "dim" : ""}" ${fAttr({ owner: key, status: s.name })} ${tip(`<b>${esc(r.o)}</b> · ${s.name}<br>${v} of ${r.list.length} documents`)}>
+        ${j === parts.length - 1 ? roundedRightRect(x, y0, wd, bh, 4, s.color) : `<rect x="${x}" y="${y0}" width="${wd}" height="${bh}" fill="${s.color}"/>`}
+        <rect x="${x}" y="${cy - band / 2}" width="${wd + 2}" height="${band}" fill="transparent"/></g>`;
+      x += sx(v);
+    });
+    g += `<text x="${x + 6}" y="${cy + 4}" class="cap">${r.list.length}</text>`;
+    g += `<g class="axis-label ${D.filters.owner === key ? "sel" : ""}" ${fAttr({ owner: key })}><text x="${pad.l - 8}" y="${cy + 4}" text-anchor="end" class="xl">${esc(clip(r.o, (pad.l - 12) / 6.4))}</text></g>`;
+  });
+  g += `<line x1="${pad.l}" x2="${pad.l}" y1="${pad.t}" y2="${pad.t + band * shown.length}" class="base"/>`;
+  el.innerHTML = `<svg width="${w}" height="${h}" role="img" aria-label="Documents by owner">${g}</svg>`;
+  bindClicks(el);
+}
+
 // 6 · Details: the documents behind the current selection
 function paintDetails() {
   const docs = filtered().slice().sort((a, b) => statusOf(a.status).order - statusOf(b.status).order || a.name.localeCompare(b.name));
   const active = Object.entries(D.filters).filter(([, v]) => v != null);
   $("#detSub").innerHTML = `${fmt(docs.length)} document${docs.length === 1 ? "" : "s"}${active.length ? " · " + active.map(([k, v]) => `<b>${esc(labelOf(k, v))}</b>`).join(" · ") : " · click any chart to drill in"}`;
-  $("#vDetail").innerHTML = docs.length ? `<table class="det"><thead><tr><th>Document</th><th>Model</th><th>Milestone</th><th>Status</th><th>Last edited</th><th>By</th></tr></thead><tbody>
-    ${docs.map((d) => `<tr data-path="${esc(d.path)}" title="Open ${esc(d.file)} · ${esc(d.variantLabel)}">
+  $("#vDetail").innerHTML = docs.length ? `<table class="det"><thead><tr><th>Document</th><th>Model</th><th>Milestone</th><th>Status</th><th>Owner</th></tr></thead><tbody>
+    ${docs.map((d) => `<tr data-path="${esc(d.path)}" data-link="${esc(d.link || "")}" title="${d.path ? "Open " + esc(d.file) : "Open in OneDrive"} · ${esc(d.variantLabel)}">
       <td class="nm">${esc(d.name)}</td><td>${esc(d.modelLabel)}</td><td>${esc(d.milestoneLabel)}</td>
       <td><span class="pill ${statusClass(d.status)}">${esc(d.status)}</span></td>
-      <td class="num">${d.editedAt ? new Date(d.editedAt).toLocaleDateString(undefined, { day: "2-digit", month: "short", year: "2-digit" }) : "—"}</td>
-      <td>${esc(d.editedBy || "—")}</td></tr>`).join("")}</tbody></table>` : `<div class="empty">No documents match the current filters</div>`;
-  $$("#vDetail tr[data-path]").forEach((tr) => tr.addEventListener("click", () => openDoc(tr.dataset.path)));
+      <td>${esc(d.owner || "—")}</td></tr>`).join("")}</tbody></table>` : `<div class="empty">No documents match the current filters</div>`;
+  $$("#vDetail tr[data-path]").forEach((tr) => tr.addEventListener("click", () => openEntry({ path: tr.dataset.path, link: tr.dataset.link })));
 }
 function downloadCsv() {
   const docs = filtered();
   const q = (s) => `"${String(s ?? "").replace(/"/g, '""')}"`;
-  const lines = [["Document", "File", "Model", "Milestone", "Variant", "Type", "Status", "Last edited", "Edited by", "Path"].map(q).join(",")]
-    .concat(docs.map((d) => [d.name, d.file, d.modelLabel, d.milestoneLabel, d.variantLabel, d.type, d.status, d.editedAt, d.editedBy, d.path].map(q).join(",")));
+  const lines = [["Document", "Model", "Milestone", "Variant", "Type", "Status", "Owner", "Notes", "Link / path"].map(q).join(",")]
+    .concat(docs.map((d) => [d.name, d.modelLabel, d.milestoneLabel, d.variantLabel, d.type, d.status, d.owner, d.notes, d.link || d.path].map(q).join(",")));
   const a = document.createElement("a");
   a.href = URL.createObjectURL(new Blob(["\ufeff" + lines.join("\r\n")], { type: "text/csv" }));
   a.download = "DocHub documents.csv";
@@ -494,6 +532,8 @@ async function renderSettings() {
     ${s.errors?.length ? `<div class="banner warn" style="border-radius:10px;margin-bottom:14px">${I.alert}<span>${s.errors.map(esc).join("<br>")}</span></div>` : ""}
     <div class="card set-card"><div class="card-body">
       <div class="kv"><span>Settings file</span><code>${esc(s.path)}</code><em>${s.exists ? `last saved ${esc(fullTime(s.loaded))}` : "not created yet — defaults in use"}</em></div>
+      <div class="kv"><span>Data source</span><b>${s.mode === "register" ? `DocHub.xlsx register — ${s.register.count} documents` : "Excel files in the folders (no DocHub.xlsx found)"}</b><em>${s.mode === "register" ? `<code>${esc(s.register.path)}</code> · saved ${esc(fullTime(s.register.modified))}` : `put DocHub.xlsx at <code>${esc(s.register.path)}</code> or set “Register workbook” in the settings file`}</em></div>
+      ${s.register?.errors?.length ? `<div class="banner warn" style="border-radius:10px;margin:6px 0">${I.alert}<span>${s.register.errors.map(esc).join("<br>")}</span></div>` : ""}
       <div class="kv"><span>Documents folder</span><code>${esc(s.documentsRoot)}</code><em>setting: “${esc(s.documentsFolder)}”</em></div>
       <div class="kv"><span>Dashboard title</span><b>${esc(s.title)}</b><em>${esc(s.organisation || "")}</em></div>
     </div></div>

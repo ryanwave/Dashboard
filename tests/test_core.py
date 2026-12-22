@@ -408,3 +408,55 @@ def test_settings_documents_folder(tmp_path, root):
     s = c.get("/api/settings").get_json()
     assert s["documentsRoot"] == str(root) and not s["errors"]
     assert c.get("/api/tree").get_json()["models"][0]["name"] == "M"
+
+
+# --------------------------------------------------------------------------
+# DocHub.xlsx register as the data source
+# --------------------------------------------------------------------------
+def _register(root, rows, stages=(("Draft", "No"), ("In Review", "No"), ("Approved", "Yes"), ("Released", "Yes")),
+              order=()):
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Documents"
+    ws.append(["Documents register"])
+    ws.append([])
+    ws.append(["Document ID", "Model", "Milestone", "Variant", "Document name", "OneDrive link", "Sign-off status",
+               "Owner", "Notes"])
+    for r in rows:
+        ws.append(list(r))
+    ls = wb.create_sheet("Lists")
+    ls.append(["Sign-off stages", "Counts as signed off?"])
+    for i, (name, so) in enumerate(stages, start=2):
+        ls.cell(i, 1, name)
+        ls.cell(i, 2, so)
+    for i, m in enumerate(order, start=3):
+        ls.cell(i, 8, m)
+    wb.save(root / "DocHub.xlsx")
+
+
+def test_register_is_the_source(root):
+    _register(root, [
+        ("D1", "M", "MS", "V", "Doc", "", "Approved", "Priya", ""),          # matches the file M/MS/V/Doc.xlsx
+        ("D2", "M", "Concept", "V2", "Plan", "https://x.sharepoint.com/Plan.xlsx", "Draft", "Rayan", "note"),
+        ("D3", "N", "Concept", "V3", "Other", "", "Frozen", "", ""),
+    ], stages=(("Draft", "No"), ("Approved", "Yes"), ("Frozen", "Yes")), order=("Concept", "MS"))
+    c = create_app(str(root)).test_client()
+    a = c.get("/api/analytics").get_json()
+    assert a["mode"] == "register" and len(a["docs"]) == 3
+    by = {d["name"]: d for d in a["docs"]}
+    assert by["Doc"]["local"] and by["Doc"]["path"] == "M/MS/V/Doc.xlsx" and by["Doc"]["owner"] == "Priya"
+    assert not by["Plan"]["local"] and by["Plan"]["link"].endswith("Plan.xlsx") and by["Plan"]["notes"] == "note"
+    assert [(s["name"], s["signedOff"]) for s in a["statuses"]] == [("Draft", False), ("Approved", True),
+                                                                   ("Frozen", True)]
+    assert [m["name"] for m in a["milestones"]] == ["Concept", "MS"]              # order from Lists
+    doc = c.get("/api/document?path=M/MS/V/Doc.xlsx").get_json()
+    assert doc["status"] == "Approved" and doc["statusLocked"]
+    assert c.post("/api/status", json={"path": "M/MS/V/Doc.xlsx", "status": "Draft"}).status_code == 400
+    t = c.get("/api/tree").get_json()
+    assert t["mode"] == "register" and [m["name"] for m in t["models"]] == ["M", "N"]
+
+
+def test_no_register_falls_back_to_folders(root):
+    c = create_app(str(root)).test_client()
+    a = c.get("/api/analytics").get_json()
+    assert a["mode"] == "folders" and [d["name"] for d in a["docs"]] == ["Doc"]

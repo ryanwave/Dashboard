@@ -89,9 +89,12 @@ def create_settings(settings_dir: Path, documents_dir: Path | None = None, overw
                   "Where the Model folders are. '.' = the folder this file is in. A relative path is relative to "
                   "this file; you can also use %OneDriveCommercial% or %USERPROFILE%. Restart DocHub after changing it."],
                  ["Dashboard title", DEFAULTS["title"], "Shown at the top of the dashboard."],
-                 ["Organisation", "", "Optional, shown under the title."]])
+                 ["Organisation", "", "Optional, shown under the title."],
+                 ["Register workbook", "DocHub.xlsx",
+                  "The Excel register the dashboard reads documents, stages and owners from. Relative to this "
+                  "file, or a full path. If it does not exist, DocHub lists the Excel files in the folders instead."]])
     ws.column_dimensions["C"].width = 90
-    for r in range(3, 6):
+    for r in range(3, 7):
         ws.cell(r, 3).alignment = Alignment(wrap_text=True, vertical="top")
         ws.cell(r, 1).font = Font(name=FONT, bold=True)
 

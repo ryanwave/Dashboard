@@ -14,6 +14,7 @@ import traceback
 
 from werkzeug.exceptions import HTTPException
 
+from . import register as reg
 from . import settings as cfg
 from .excel_writer import EditError
 from .settings_template import create_settings
@@ -64,11 +65,100 @@ def create_app(root: str) -> Flask:
     app.store = store
     app.settings_root = settings_root
 
+    def register():
+        """(register content or None, its path) — DocHub.xlsx, the hand-filled register."""
+        p = reg.locate(settings_root, cfg.load(settings_root).get("register"))
+        return (reg.load(p) if p.is_file() else None), p
+
     def settings() -> dict:
         s = cfg.load(settings_root)
+        rd, _ = register()
+        if rd and rd["statuses"]:
+            # stages (and which count as signed off) come from the register's Lists sheet;
+            # colours / descriptions from DocHub Settings.xlsx when it names the same stage
+            known = {x["name"].lower(): x for x in s["statuses"]}
+            ramp = [x["color"] for x in cfg.DEFAULT_STATUSES]
+            merged = []
+            for i, st in enumerate(rd["statuses"]):
+                k = known.get(st["name"].lower(), {})
+                merged.append({"name": st["name"], "order": i + 1, "signedOff": st["signedOff"],
+                               "color": k.get("color") or ramp[min(i, len(ramp) - 1)],
+                               "description": k.get("description", "")})
+            s = {**s, "statuses": merged}
         store.default_status = s["statuses"][0]["name"]
         store.statuses = [x["name"] for x in s["statuses"]]
         return s
+
+    def _match_local(row, by_stem):
+        """The actual Excel file behind a register row, if it is in the synced folder."""
+        parts = [p for p in (row["model"], row["milestone"], row["variant"]) if p]
+        for ext in (".xlsx", ".xlsm"):
+            f = store.root.joinpath(*parts, row["name"] + ext) if parts else store.root / (row["name"] + ext)
+            if f.is_file():
+                return f
+        hits = by_stem.get(row["name"].lower(), [])
+        if len(hits) == 1:
+            return hits[0]
+        if row["link"]:
+            from urllib.parse import unquote
+            stem = unquote(row["link"].split("?")[0].rstrip("/").rsplit("/", 1)[-1]).rsplit(".", 1)[0].lower()
+            hits = by_stem.get(stem, [])
+            if len(hits) == 1:
+                return hits[0]
+        return None
+
+    def register_tree(rd, s) -> dict:
+        """The folder-tree shape (models > milestones > variants > documents) built from the register."""
+        by_stem = {}
+        for f in store.all_docs():
+            by_stem.setdefault(f.stem.lower(), []).append(f)
+        first = s["statuses"][0]["name"]
+        models, root_docs = {}, []
+        for row in rd["docs"]:
+            local = _match_local(row, by_stem)
+            if local is not None:
+                d = store.doc_summary(local, local.parent)
+                d["folder"] = ""
+            else:
+                d = {"file": row["name"] + ".xlsx", "path": "", "format": "xlsx", "supported": True, "size": 0,
+                     "modified": "", "editedAt": "", "editedBy": "", "rev": 0, "revisions": 0,
+                     "lastUser": None, "lastNote": None, "folder": ""}
+            d.update(name=row["name"], status=row["status"] or first, owner=row["owner"], notes=row["notes"],
+                     link=row["link"], id=row["id"], local=local is not None, register=True)
+            if not row["model"]:
+                root_docs.append(d)
+                continue
+            m = models.setdefault(row["model"], {"name": row["model"], "milestones": {}, "documents": []})
+            if not row["milestone"]:
+                m["documents"].append(d)
+                continue
+            ms = m["milestones"].setdefault(row["milestone"], {"name": row["milestone"], "variants": {},
+                                                               "documents": []})
+            if not row["variant"]:
+                ms["documents"].append(d)
+                continue
+            v = ms["variants"].setdefault(row["variant"], {"name": row["variant"], "documents": []})
+            v["documents"].append(d)
+        return {"root": str(store.root), "rootDocuments": root_docs, "statuses": [x["name"] for x in s["statuses"]],
+                "models": [{**m, "milestones": [{**ms, "variants": list(ms["variants"].values())}
+                                                for ms in m["milestones"].values()]} for m in models.values()]}
+
+    def current_tree():
+        """(decorated tree, settings, register content or None)."""
+        s = settings()
+        rd, rpath = register()
+        if rd is not None:
+            t = _decorate(register_tree(rd, s), s)
+            order = {name.lower(): i for i, name in enumerate(rd["milestoneOrder"])}
+            if order:   # milestone order typed on the register's Lists sheet
+                for m in t["models"]:
+                    m["milestones"].sort(key=lambda x: (order.get(x["name"].lower(), 999), x["order"], x["label"]))
+            t.update(mode="register", registerFile=str(rpath), registerModified=rd.get("modified"),
+                     registerErrors=rd["errors"])
+            return t, s, rd
+        t = _decorate(store.tree(), s)
+        t["mode"] = "folders"
+        return t, s, None
 
     def err(msg, status=400, **extra):
         return jsonify({"error": msg, **extra}), status
@@ -129,13 +219,12 @@ def create_app(root: str) -> Flask:
     # ----------------------------------------------------------------- api
     @app.get("/api/tree")
     def tree():
-        return jsonify(_decorate(store.tree(), settings()))
+        return jsonify(current_tree()[0])
 
     @app.get("/api/analytics")
     def analytics():
         """Everything the dashboard plots, as flat lists (aggregated in the browser)."""
-        s = settings()
-        t = _decorate(store.tree(), s)
+        t, s, rd = current_tree()
         docs = []
 
         def add(d, m=None, ms=None, v=None):
@@ -147,6 +236,8 @@ def create_app(root: str) -> Flask:
                 "variant": v["name"] if v else "", "variantLabel": v["label"] if v else "(no variant)",
                 "type": cfg.doc_type(s, d["file"]), "status": d["status"], "editedAt": d["editedAt"],
                 "editedBy": d["editedBy"], "revisions": d["revisions"], "rev": d["rev"],
+                "owner": d.get("owner", ""), "notes": d.get("notes", ""), "link": d.get("link", ""),
+                "local": d.get("local", True), "id": d.get("id", d["path"]),
             })
         for d in t.get("rootDocuments", []):
             add(d)
@@ -159,20 +250,25 @@ def create_app(root: str) -> Flask:
                 for v in ms["variants"]:
                     for d in v["documents"]:
                         add(d, m, ms, v)
-        paths = {d["path"] for d in docs}
-        edits = [{"time": a["time"], "user": a.get("user"), "path": a.get("path"), "count": a.get("count", 0)}
+        paths = {d["path"] for d in docs if d["path"]}
+        edits = [] if rd is not None else [{"time": a["time"], "user": a.get("user"), "path": a.get("path"), "count": a.get("count", 0)}
                  for a in store.activity() if a.get("action") in ("edit", "restore", "external")
                  and a.get("path") in paths]
-        status_events = [e for e in store.status_events() if e["path"] in paths]
+        status_events = [] if rd is not None else [e for e in store.status_events() if e["path"] in paths]
         milestones = {}
         for m in t["models"]:
             for ms in m["milestones"]:
                 milestones.setdefault(ms["name"], {"name": ms["name"], "label": ms["label"], "order": ms["order"],
                                                    "target": ms.get("target")})
+        ms_order = {name.lower(): i for i, name in enumerate(rd["milestoneOrder"])} if rd else {}
+        ms_sorted = sorted(milestones.values(), key=lambda x: (ms_order.get(x["name"].lower(), 999), x["order"],
+                                                               x["label"].lower()))
         return jsonify({
+            "mode": t["mode"], "source": t.get("registerFile"), "sourceModified": t.get("registerModified"),
+            "sourceErrors": t.get("registerErrors", []),
             "title": s["title"], "organisation": s["organisation"], "statuses": s["statuses"],
             "models": [{"name": m["name"], "label": m["label"], "order": m["order"]} for m in t["models"]],
-            "milestones": sorted(milestones.values(), key=lambda x: (x["order"], x["label"].lower())),
+            "milestones": ms_sorted,
             "types": [t_["name"] for t_ in s["types"]] + ["Other"],
             "docs": docs, "edits": edits, "statusEvents": status_events,
             "now": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
@@ -205,6 +301,11 @@ def create_app(root: str) -> Flask:
                         "unmapped": {k: sorted(v) for k, v in unmapped.items()},
                         "path": str(path), "exists": path.is_file(), "documentsRoot": str(store.root),
                         "errors": s["errors"] + startup_errors,
+                        "mode": "register" if register()[0] is not None else "folders",
+                        "register": {"path": str(register()[1]), "exists": register()[1].is_file(),
+                                     "count": len((register()[0] or {}).get("docs", [])),
+                                     "modified": (register()[0] or {}).get("modified"),
+                                     "errors": (register()[0] or {}).get("errors", [])},
                         "canOpen": hasattr(os, "startfile")})
 
     @app.post("/api/settings/create")
@@ -269,7 +370,19 @@ def create_app(root: str) -> Flask:
     def document():
         path = request.args["path"]
         rev = request.args.get("rev", type=int)
-        return jsonify(store.load(path, rev))
+        doc = store.load(path, rev)
+        t, _, rd = current_tree()
+        if rd is not None:   # stage comes from the register; it is changed there
+            def walk(n):
+                for d in n.get("documents", []) + n.get("rootDocuments", []):
+                    yield d
+                for c in n.get("models", []) + n.get("milestones", []) + n.get("variants", []):
+                    yield from walk(c)
+            hit = next((d for d in walk(t) if d.get("path") == path), None)
+            if hit:
+                doc.update(status=hit["status"], owner=hit.get("owner", ""))
+            doc["statusLocked"] = True
+        return jsonify(doc)
 
     @app.get("/api/history")
     def history():
@@ -298,6 +411,8 @@ def create_app(root: str) -> Flask:
     def status():
         body = request.get_json(force=True)
         settings()
+        if register()[0] is not None:
+            return err("Sign-off stages come from DocHub.xlsx — change the stage there and refresh.", 400)
         store.set_status(body["path"], body["status"], body.get("user"))
         return jsonify({"ok": True})
 

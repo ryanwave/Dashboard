@@ -22,6 +22,22 @@ automatically.
 | No overview for management | Dashboard with document count, revisions, contributors, status (Draft → In Review → Approved → Released) and a live audit trail |
 | People still need the Excel file | **Export to .xlsx at any time**, with or without unsaved edits. The server file stays a normal Excel file |
 
+## Where the dashboard's data comes from
+
+**`DocHub.xlsx` (the Excel register) is the source** when it is found: next to
+`DocHub Settings.xlsx` in the DocHub folder, or wherever the *Register workbook* setting points.
+
+- Documents, Model / Milestone / Variant, sign-off stage, owner and notes come from its
+  **Documents** sheet. Columns are found by their headings, so you can reorder them.
+- The stages, which count as signed off, and the milestone order come from its **Lists** sheet.
+- Clicking a document opens it in DocHub's editor when the actual file is in the synced folder
+  (same Model / Milestone / Variant / name, or a unique file name); otherwise its **OneDrive link** opens.
+- Stages are changed in DocHub.xlsx (the web app shows them but does not change them), so the
+  Excel register and the web dashboard always agree. Edit the register, save, press **Refresh**.
+
+Without DocHub.xlsx, DocHub lists the Excel files it finds in the
+`Model\Milestone\Variant` folders instead, and stages are set inside the app.
+
 ## Dashboard
 
 The home page is a one-window, Power BI-style report of where every document stands:
